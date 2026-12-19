@@ -156,6 +156,9 @@ struct InitExitArgs {
     /// Override tcp-mux tunnel transport listen port (default 9443)
     #[arg(long)]
     tcp_port: Option<u16>,
+    /// Max concurrent client connections across all Entry listeners (0 = unlimited)
+    #[arg(long, default_value_t = 2048)]
+    max_conns: usize,
     /// Max concurrent client connections per IP (0 = unlimited)
     #[arg(long, default_value_t = 0)]
     max_conns_per_ip: usize,
@@ -214,6 +217,9 @@ struct InitEntryArgs {
     /// Override the largest yamux frame this node sends, in KiB (1-64); affects uploads only
     #[arg(long)]
     split_send_kib: Option<usize>,
+    /// Override max concurrent client connections across all Entry listeners (0 = unlimited)
+    #[arg(long)]
+    max_conns: Option<usize>,
     /// Override max concurrent connections per client IP (0 = unlimited)
     #[arg(long)]
     max_conns_per_ip: Option<usize>,
@@ -818,6 +824,7 @@ async fn main() -> Result<()> {
                     None => HttpProxyConfig::default(),
                 };
                 let limits = LimitsConfig {
+                    max_conns: args.max_conns,
                     max_conns_per_ip: args.max_conns_per_ip,
                     max_kbps_per_conn: args.max_kbps_per_conn,
                     max_daily_gb: args.max_daily_gb,
@@ -884,6 +891,9 @@ async fn main() -> Result<()> {
                 }
                 if let Some(kib) = args.split_send_kib {
                     cfg.pool.split_send_size_kib = Some(kib);
+                }
+                if let Some(v) = args.max_conns {
+                    cfg.limits.max_conns = v;
                 }
                 if let Some(v) = args.max_conns_per_ip {
                     cfg.limits.max_conns_per_ip = v;

@@ -139,9 +139,16 @@ impl Default for HttpProxyConfig {
     }
 }
 
-/// Optional per-IP connection cap, per-connection throughput cap, and daily UTC bandwidth cap.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_max_conns() -> usize {
+    2048
+}
+
+/// Optional global connection cap, per-IP connection cap, per-connection throughput cap, and daily UTC bandwidth cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitsConfig {
+    /// Maximum concurrent client connections across all Entry listeners (`0` = unlimited).
+    #[serde(default = "default_max_conns")]
+    pub max_conns: usize,
     /// Maximum concurrent connections per client IP (`0` = unlimited).
     #[serde(default)]
     pub max_conns_per_ip: usize,
@@ -151,6 +158,17 @@ pub struct LimitsConfig {
     /// Maximum total daily traffic in GiB across Entry (`0` = unlimited).
     #[serde(default)]
     pub max_daily_gb: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_conns: default_max_conns(),
+            max_conns_per_ip: 0,
+            max_kbps_per_conn: 0,
+            max_daily_gb: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1428,6 +1446,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn limits_max_conns_default_and_override() {
+        let mut cfg = base_valid_entry_config();
+        assert_eq!(cfg.limits.max_conns, 2048);
+        cfg.limits.max_conns = 8192;
+        assert!(cfg.validate().is_ok());
+
+        let omitted: LimitsConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.max_conns, 2048);
+        let custom: LimitsConfig = toml::from_str("max_conns = 8192").unwrap();
+        assert_eq!(custom.max_conns, 8192);
+        let unlimited: LimitsConfig = toml::from_str("max_conns = 0").unwrap();
+        assert_eq!(unlimited.max_conns, 0);
+    }
+
+    #[test]
     fn mux_split_send_size_validation() {
         let mut cfg = base_valid_entry_config();
         cfg.pool.split_send_size_kib = Some(64);
@@ -1518,6 +1551,7 @@ mod tests {
                 allow_private_targets: false,
             }),
             limits: Some(LimitsConfig {
+                max_conns: 8192,
                 max_conns_per_ip: 64,
                 max_kbps_per_conn: 4096,
                 max_daily_gb: 50,

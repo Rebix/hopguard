@@ -29,7 +29,6 @@ use tokio::task::JoinHandle;
 const MAX_UDP_PEERS: usize = 4096;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const PRE_AUTH_CONCURRENCY_LIMIT: usize = 256;
-const CLIENT_CONCURRENCY_LIMIT: usize = 2048;
 const FAILOVER_ALL_FAILED_COOLDOWN: Duration = Duration::from_secs(2);
 /// Must outlast Exit's worst case (6s DNS lookup + 10s connect) so clients get the real reason.
 const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(18);
@@ -1392,7 +1391,16 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
         last_all_failed: None,
     }));
     let generation_counter = Arc::new(AtomicU64::new(1));
-    let client_conn_sem = Arc::new(Semaphore::new(CLIENT_CONCURRENCY_LIMIT));
+    let max_conns = if cfg.limits.max_conns == 0 {
+        Semaphore::MAX_PERMITS
+    } else {
+        cfg.limits.max_conns.min(Semaphore::MAX_PERMITS)
+    };
+    tracing::info!(
+        max_conns = cfg.limits.max_conns,
+        "entry global client connection limit configured"
+    );
+    let client_conn_sem = Arc::new(Semaphore::new(max_conns));
     let mut bound_reverse_transports = Vec::new();
     let mut initial_hop_port = None;
 
