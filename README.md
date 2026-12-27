@@ -24,6 +24,17 @@
 
 **Language / زبان:** **English** | **[🇮🇷 فارسی (README.fa.md)](README.fa.md)** | **[📘 راهنمای کامل فارسی (docs/GUIDE.fa.md)](docs/GUIDE.fa.md)**
 
+<p align="center">
+  <a href="https://packetspan.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/SamNet-dev/SamNet-dev/main/assets/packetspan-dark.png">
+      <img src="https://raw.githubusercontent.com/SamNet-dev/SamNet-dev/main/assets/packetspan-light.png" width="640" alt="PacketSpan: learn networking with free CCNA labs in your browser">
+    </picture>
+  </a>
+  <br>
+  <sub>From the maker of HopGuard: <a href="https://packetspan.com">packetspan.com</a> &nbsp;·&nbsp; <a href="https://packetspan.com/fa">نسخه فارسی</a></sub>
+</p>
+
 <br/>
 
 ![HopGuard 3-Tab Live TUI Overview](docs/screenshots/02-tui-overview.png)
