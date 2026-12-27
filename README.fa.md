@@ -21,7 +21,7 @@
 
 **زبان / Language:** **[🇺🇸 English (README.md)](README.md)** | **🇮🇷 فارسی** | **[📘 راهنمای کامل گام‌به‌گام فارسی (docs/GUIDE.fa.md)](docs/GUIDE.fa.md)**
 
-<p align="center" dir="rtl">
+<p align="center">
   <a href="https://packetspan.com/fa">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/SamNet-dev/SamNet-dev/main/assets/packetspan-fa-dark.png">
@@ -29,7 +29,7 @@
     </picture>
   </a>
   <br>
-  <sub>از سازنده HopGuard: <a href="https://packetspan.com/fa">packetspan.com/fa</a> &nbsp;·&nbsp; <a href="https://packetspan.com">English</a></sub>
+  <sub><a href="https://packetspan.com/fa">packetspan.com/fa</a> &nbsp;·&nbsp; <a href="https://packetspan.com">English</a></sub>
 </p>
 
 <br/>
