@@ -342,6 +342,8 @@ pub struct PoolConfig {
     pub size: usize,
     #[serde(default = "default_max_session_age")]
     pub max_session_age_secs: u64,
+    /// Largest yamux DATA frame this node *sends*, in KiB (`1..=64`; unset = yamux default, 16 KiB).
+    /// Exit's value shapes downloads and Entry's value shapes uploads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_send_size_kib: Option<usize>,
 }
@@ -361,6 +363,18 @@ impl Default for PoolConfig {
             max_session_age_secs: default_max_session_age(),
             split_send_size_kib: None,
         }
+    }
+}
+
+/// Relay copy buffers are 64 KiB, so a larger yamux split size could never take effect.
+pub const MAX_SPLIT_SEND_SIZE_KIB: usize = 64;
+
+fn validate_split_send_size(field: &str, kib: Option<usize>) -> Result<()> {
+    match kib {
+        Some(k) if !(1..=MAX_SPLIT_SEND_SIZE_KIB).contains(&k) => Err(anyhow!(
+            "{field} must be between 1 and {MAX_SPLIT_SEND_SIZE_KIB}"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -476,7 +490,22 @@ fn default_metrics_addr() -> String {
     "127.0.0.1:9090".to_string()
 }
 
+/// Longest host name the mux stream header can carry (one length byte).
+pub const MAX_TARGET_HOST_LEN: usize = 255;
+
+/// Strips the brackets from an IPv6 literal such as `[::1]`, which the resolver does not accept.
+pub fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn validate_host_str(field: &str, host: &str) -> Result<()> {
+    if host.len() > MAX_TARGET_HOST_LEN {
+        return Err(anyhow!(
+            "invalid {field}: host must be at most {MAX_TARGET_HOST_LEN} bytes"
+        ));
+    }
     if host.is_empty() || host.chars().any(char::is_whitespace) {
         return Err(anyhow!(
             "invalid {field}: host must be non-empty and contain no whitespace"
@@ -640,13 +669,7 @@ impl Config {
         if !(1..=16).contains(&self.pool.size) {
             return Err(anyhow!("pool.size must be between 1 and 16"));
         }
-        if let Some(kib) = self.pool.split_send_size_kib {
-            if !(1..=256).contains(&kib) {
-                return Err(anyhow!(
-                    "pool.split_send_size_kib must be between 1 and 256"
-                ));
-            }
-        }
+        validate_split_send_size("pool.split_send_size_kib", self.pool.split_send_size_kib)?;
 
         validate_port_hop_bounds(&self.port_hop)?;
 
@@ -967,13 +990,19 @@ impl Config {
         #[cfg(unix)]
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
-                .truncate(true)
+                .truncate(false)
                 .mode(0o600)
                 .open(path)?;
+            // `mode` only applies to new files; tighten an existing one before writing the PSK.
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("failed restricting {} to 0600", path.display()))?;
+            }
+            file.set_len(0)?;
             file.write_all(body.as_bytes())?;
         }
         #[cfg(not(unix))]
@@ -1220,6 +1249,10 @@ impl PairingToken {
             if !(1..=16).contains(&p.size) {
                 return Err(anyhow!("pairing token pool.size must be between 1 and 16"));
             }
+            validate_split_send_size(
+                "pairing token pool.split_send_size_kib",
+                p.split_send_size_kib,
+            )?;
         }
 
         Ok(parsed)
@@ -1312,6 +1345,23 @@ impl PairingToken {
             cfg.http_proxy.enabled = false;
         }
 
+        // The token may carry credentials for only one of the two proxies. Never leave the other
+        // one open to the network: reuse the credentials on any non-loopback bind.
+        let loopback_only = cfg
+            .bind_ip
+            .as_deref()
+            .and_then(|ip| parse_bind_ip(ip).ok())
+            .is_some_and(|ip| ip.is_loopback());
+        if !loopback_only {
+            if cfg.http_proxy.username.is_none() {
+                cfg.http_proxy.username = cfg.socks5.username.clone();
+                cfg.http_proxy.password = cfg.socks5.password.clone();
+            } else if cfg.socks5.username.is_none() {
+                cfg.socks5.username = cfg.http_proxy.username.clone();
+                cfg.socks5.password = cfg.http_proxy.password.clone();
+            }
+        }
+
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1384,10 +1434,58 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.pool.split_send_size_kib = None;
         assert!(cfg.validate().is_ok());
-        for bad in [0, 257] {
+        for bad in [0, 65, 256] {
             cfg.pool.split_send_size_kib = Some(bad);
             assert!(cfg.validate().is_err());
+            assert!(PairingToken::decode(&cfg.encode_token().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_host_names_longer_than_the_stream_header_allows() {
+        let mut cfg = base_valid_entry_config();
+        cfg.forwards[0].target_host = "a".repeat(MAX_TARGET_HOST_LEN);
+        assert!(cfg.validate().is_ok());
+        cfg.forwards[0].target_host.push('a');
+        assert!(cfg.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_tightens_permissions_of_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("hopguard-perm-{}.toml", std::process::id()));
+        fs::write(&path, "x".repeat(20_000)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg = base_valid_entry_config();
+        cfg.save(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let loaded = Config::load(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(mode, 0o600);
+        assert_eq!(loaded.unwrap(), cfg);
+    }
+
+    #[test]
+    fn client_config_never_opens_an_unauthenticated_proxy_to_the_network() {
+        let mut exit_cfg = base_valid_entry_config();
+        exit_cfg.role = Role::Exit;
+        exit_cfg.socks5.enabled = true;
+        exit_cfg.socks5.username = Some("sam".to_string());
+        exit_cfg.socks5.password = Some("secretpass".to_string());
+        let tok = PairingToken::decode(&exit_cfg.encode_token().unwrap()).unwrap();
+        let build = |bind: &str| {
+            tok.clone()
+                .into_client_config(1080, 8080, Some(bind.to_string()), false)
+                .unwrap()
+        };
+
+        for bind in ["0.0.0.0", "192.168.1.10", "::"] {
+            let cfg = build(bind);
+            assert_eq!(cfg.http_proxy.username.as_deref(), Some("sam"), "{bind}");
+            assert_eq!(cfg.http_proxy.password, cfg.socks5.password, "{bind}");
+        }
+        assert!(build("127.0.0.1").http_proxy.username.is_none());
     }
 
     #[test]

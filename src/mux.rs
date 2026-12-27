@@ -230,26 +230,40 @@ pub struct MuxClient {
     active_streams: Arc<AtomicUsize>,
 }
 
-static SPLIT_SEND_SIZE_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Live-reloadable yamux split send size owned by one engine and read by each new mux session.
+/// Kept per engine so an Entry and an Exit in the same process never overwrite each other.
+#[derive(Clone, Debug, Default)]
+pub struct SplitSendSize(Arc<AtomicUsize>);
 
-pub fn set_split_send_size(bytes: Option<usize>) {
-    SPLIT_SEND_SIZE_BYTES.store(bytes.unwrap_or(0), Ordering::Relaxed);
+impl SplitSendSize {
+    pub fn new(bytes: Option<usize>) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes.unwrap_or(0))))
+    }
+
+    pub fn set(&self, bytes: Option<usize>) {
+        self.0.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Option<usize> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|&b| b != 0)
+    }
 }
 
-fn build_yamux_config() -> yamux::Config {
+fn build_yamux_config(split_send_size: Option<usize>) -> yamux::Config {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(YAMUX_MAX_NUM_STREAMS);
     cfg.set_max_connection_receive_window(Some(YAMUX_MAX_CONN_RECV_WINDOW));
-    let split = SPLIT_SEND_SIZE_BYTES.load(Ordering::Relaxed);
-    if split != 0 {
+    if let Some(split) = split_send_size {
         cfg.set_split_send_size(split);
     }
     cfg
 }
 
 impl MuxClient {
-    pub fn spawn(stream: BoxedStream) -> Self {
-        let cfg = build_yamux_config();
+    /// Starts a client mux session. `split_send_size` caps the DATA frames it sends, in bytes
+    /// (`None` = yamux default).
+    pub fn spawn(stream: BoxedStream, split_send_size: Option<usize>) -> Self {
+        let cfg = build_yamux_config(split_send_size);
         let mut conn = yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Client);
         let (open_tx, mut open_rx) = mpsc::channel::<
             oneshot::Sender<std::result::Result<yamux::Stream, yamux::ConnectionError>>,
@@ -424,12 +438,16 @@ impl MuxClient {
 }
 
 /// Runs a server-side `yamux::Connection` loop, spawning `handler` for each incoming stream.
-pub async fn run_mux_server<F, Fut>(stream: BoxedStream, handler: F) -> Result<()>
+pub async fn run_mux_server<F, Fut>(
+    stream: BoxedStream,
+    split_send_size: Option<usize>,
+    handler: F,
+) -> Result<()>
 where
     F: Fn(StreamHeader, MuxStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let cfg = build_yamux_config();
+    let cfg = build_yamux_config(split_send_size);
     let mut conn = yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Server);
     let handler = Arc::new(handler);
 

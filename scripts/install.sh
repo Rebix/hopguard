@@ -33,6 +33,7 @@ OPT_MAX_CONNS_PER_IP=""
 OPT_MAX_KBPS_PER_CONN=""
 OPT_MAX_DAILY_GB=""
 OPT_POOL_SIZE=""
+OPT_SPLIT_SEND_KIB=""
 OPT_PORT_HOP="false"
 OPT_TG_TOKEN=""
 OPT_TG_CHAT_ID=""
@@ -76,11 +77,12 @@ Non-Interactive Install Options:
   --forward <SPEC>       Forward rule LISTEN:TARGET[/tcp|udp|both] (repeatable; default 443:10443/tcp)
   --token <hg1://...>    Pairing token from Exit server (required for --role entry)
   --sni <DOMAIN>         Override TLS/WSS SNI domain (Exit)
-  --ws-host <DOMAIN>     Custom HTTP Host header for ws-mux/wss (Cloudflare CDN)
+  --ws-host <DOMAIN>     Custom HTTP Host header for ws-mux/wss (CDNs: ws-mux only)
   --max-conns-per-ip <N> Max concurrent connections per client IP (0 = unlimited)
   --max-kbps-per-conn <K> Max throughput per connection in KiB/s (0 = unlimited)
   --max-daily-gb <GB>    Max daily UTC bandwidth quota in GiB (0 = unlimited)
   --pool-size <1-16>     Parallel mux sessions per transport (default: 2)
+  --split-send-kib <1-64> Largest tunnel frame this node sends, in KiB (default: 16)
   --port-hop             Enable deterministic port-hopping (Direct Exit only)
   --telegram-token <TOK> Optional Telegram Admin Bot token
   --telegram-chat-id <ID> Optional Telegram Admin Chat ID
@@ -216,6 +218,11 @@ while [[ $# -gt 0 ]]; do
     --pool-size)
       require_arg "$1" "$#"
       OPT_POOL_SIZE="$2"
+      shift 2
+      ;;
+    --split-send-kib)
+      require_arg "$1" "$#"
+      OPT_SPLIT_SEND_KIB="$2"
       shift 2
       ;;
     --port-hop)
@@ -665,6 +672,12 @@ configure_ufw_from_config() {
       open_ufw_port_hop "${cfg}"
     fi
   elif [[ "${role}" == "entry" ]]; then
+    case "$(get_top_toml_string "${cfg}" "bind_ip")" in
+      127.*|::1|"[::1]")
+        echo "[*] UFW is active — this node only listens on this machine; no ports opened."
+        return 0
+        ;;
+    esac
     echo "[*] UFW is active — opening Entry ports from ${cfg}..."
     open_ufw_forwards "${cfg}"
     open_ufw_socks5 "${cfg}"
@@ -780,6 +793,9 @@ else
       if [[ -n "${OPT_POOL_SIZE}" ]]; then
         INIT_CMD+=(--pool-size "${OPT_POOL_SIZE}")
       fi
+      if [[ -n "${OPT_SPLIT_SEND_KIB}" ]]; then
+        INIT_CMD+=(--split-send-kib "${OPT_SPLIT_SEND_KIB}")
+      fi
       if [[ "${OPT_PORT_HOP}" == "true" ]]; then
         INIT_CMD+=(--port-hop)
       fi
@@ -809,6 +825,18 @@ else
       fi
       if [[ -n "${OPT_POOL_SIZE}" ]]; then
         INIT_CMD+=(--pool-size "${OPT_POOL_SIZE}")
+      fi
+      if [[ -n "${OPT_SPLIT_SEND_KIB}" ]]; then
+        INIT_CMD+=(--split-send-kib "${OPT_SPLIT_SEND_KIB}")
+      fi
+      if [[ -n "${OPT_MAX_CONNS_PER_IP}" ]]; then
+        INIT_CMD+=(--max-conns-per-ip "${OPT_MAX_CONNS_PER_IP}")
+      fi
+      if [[ -n "${OPT_MAX_KBPS_PER_CONN}" ]]; then
+        INIT_CMD+=(--max-kbps-per-conn "${OPT_MAX_KBPS_PER_CONN}")
+      fi
+      if [[ -n "${OPT_MAX_DAILY_GB}" ]]; then
+        INIT_CMD+=(--max-daily-gb "${OPT_MAX_DAILY_GB}")
       fi
       if [[ -n "${OPT_TG_TOKEN}" ]]; then
         INIT_CMD+=(--telegram-token "${OPT_TG_TOKEN}")

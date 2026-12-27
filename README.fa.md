@@ -166,15 +166,17 @@ hopguard qr --config /etc/hopguard/config.toml --host YOUR_ENTRY_IP
 <div dir="rtl">
 
 ### ۳. اتصال از پشت Cloudflare CDN (`--ws-host`)
-برای عبور `ws-mux` و `wss` از پشت کلودفلر یا CDNهای دیگر با هدر `Host` دلخواه:
+برای عبور `ws-mux` از پشت کلودفلر یا CDNهای دیگر:
 
 </div>
 
 ```bash
-hopguard init exit --host YOUR_EXIT_IP --sni cdn.yourdomain.com --ws-host cdn.yourdomain.com --forward 443:10443/tcp
+hopguard init exit --host cdn.yourdomain.com --ws-host cdn.yourdomain.com --forward 443:10443/tcp
 ```
 
 <div dir="rtl">
+
+فقط `ws-mux` از CDN عبور می‌کند. `wss` و `tcp-tls` گواهی TLS خود سرور خارج را بررسی می‌کنند و CDN آن را عوض می‌کند، پس HopGuard اتصال را رد می‌کند. مقدار `--host` باید همان دامنه پروکسی‌شده (ابر نارنجی) باشد، نه آی‌پی سرور. خود `ws-mux` رمزنگاری ندارد؛ آن را برای ترافیک رمزشده مثل Xray یا WireGuard به کار ببرید.
 
 ### ۴. سرور خارج پشتیبان (Multi-Exit Failover) و حالت معکوس (Reverse-Dial)
 - **سرور خارج پشتیبان:** با افزودن `--backup-exit BACKUP_IP` اگر سرور خارج اصلی قطع یا فیلتر شود، ترافیک به‌صورت خودکار روی سرور پشتیبان منتقل می‌شود.

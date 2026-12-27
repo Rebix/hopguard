@@ -141,7 +141,7 @@ struct InitExitArgs {
     /// Override TLS/WSS SNI domain
     #[arg(long)]
     sni: Option<String>,
-    /// Custom HTTP Host header for ws-mux/wss (Cloudflare CDN / domain fronting)
+    /// Custom HTTP Host header for ws-mux/wss (CDNs work with ws-mux only; set --host to the CDN domain)
     #[arg(long)]
     ws_host: Option<String>,
     /// Override tcp-tls tunnel transport listen port (default 8443)
@@ -168,7 +168,7 @@ struct InitExitArgs {
     /// Parallel mux sessions per active transport
     #[arg(long, default_value_t = 2)]
     pool_size: usize,
-    /// Yamux frame split size in KiB (1-256)
+    /// Largest yamux frame this node sends, in KiB (1-64, default 16); larger can speed up downloads
     #[arg(long)]
     split_send_kib: Option<usize>,
     /// Enable deterministic HMAC-SHA256 port-hopping
@@ -211,7 +211,7 @@ struct InitEntryArgs {
     /// Override parallel mux sessions per active transport
     #[arg(long)]
     pool_size: Option<usize>,
-    /// Override yamux frame split size in KiB (1-256)
+    /// Override the largest yamux frame this node sends, in KiB (1-64); affects uploads only
     #[arg(long)]
     split_send_kib: Option<usize>,
     /// Override max concurrent connections per client IP (0 = unlimited)
@@ -270,6 +270,9 @@ struct ClientArgs {
     /// Override parallel mux sessions per active transport
     #[arg(long)]
     pool_size: Option<usize>,
+    /// Override the largest yamux frame this client sends, in KiB (1-64); affects uploads only
+    #[arg(long)]
+    split_send_kib: Option<usize>,
     /// Local metrics & Web UI bind address
     #[arg(long, default_value = "127.0.0.1:9090")]
     metrics_addr: String,
@@ -407,7 +410,6 @@ fn load_probe_config(args: ProbeArgs) -> Result<(Config, Option<PathBuf>)> {
             (cfg, Some(path))
         }
     };
-    hopguard::mux::set_split_send_size(cfg.pool.split_send_size_bytes());
     Ok((cfg, path))
 }
 
@@ -547,39 +549,16 @@ async fn check_local_port_bindings(
                 }
             }
         }
-        (Role::Entry, TunnelMode::Direct) => {
-            for fwd in &cfg.forwards {
-                if fwd.listen_port == 0 {
-                    continue;
-                }
-                let label = format!("forward -> {}:{}", fwd.target_host, fwd.target_port);
-                if matches!(fwd.proto, ForwardProto::Tcp | ForwardProto::Both) {
-                    targets.push((
-                        "tcp",
-                        label.clone(),
-                        format_bind_addr(bind_host, fwd.listen_port),
-                    ));
-                }
-                if matches!(fwd.proto, ForwardProto::Udp | ForwardProto::Both) {
-                    targets.push(("udp", label, format_bind_addr(bind_host, fwd.listen_port)));
-                }
-            }
-            if cfg.socks5.enabled && cfg.socks5.listen_port != 0 {
-                targets.push((
-                    "tcp",
-                    "built-in SOCKS5".to_string(),
-                    format_bind_addr(bind_host, cfg.socks5.listen_port),
-                ));
-            }
-        }
-        (Role::Entry, TunnelMode::Reverse) => {
-            for ep in &cfg.transports {
-                if ep.port != 0 {
-                    targets.push((
-                        "tcp",
-                        format!("reverse transport {}", ep.kind),
-                        format_bind_addr(bind_host, ep.port),
-                    ));
+        (Role::Entry, mode) => {
+            if mode == TunnelMode::Reverse {
+                for ep in &cfg.transports {
+                    if ep.port != 0 {
+                        targets.push((
+                            "tcp",
+                            format!("reverse transport {}", ep.kind),
+                            format_bind_addr(bind_host, ep.port),
+                        ));
+                    }
                 }
             }
             for fwd in &cfg.forwards {
@@ -598,12 +577,21 @@ async fn check_local_port_bindings(
                     targets.push(("udp", label, format_bind_addr(bind_host, fwd.listen_port)));
                 }
             }
-            if cfg.socks5.enabled && cfg.socks5.listen_port != 0 {
-                targets.push((
-                    "tcp",
-                    "built-in SOCKS5".to_string(),
-                    format_bind_addr(bind_host, cfg.socks5.listen_port),
-                ));
+            for (enabled, label, port) in [
+                (
+                    cfg.socks5.enabled,
+                    "built-in SOCKS5",
+                    cfg.socks5.listen_port,
+                ),
+                (
+                    cfg.http_proxy.enabled,
+                    "built-in HTTP proxy",
+                    cfg.http_proxy.listen_port,
+                ),
+            ] {
+                if enabled && port != 0 {
+                    targets.push(("tcp", label.to_string(), format_bind_addr(bind_host, port)));
+                }
             }
         }
         (Role::Exit, TunnelMode::Reverse) => {}
@@ -929,6 +917,7 @@ async fn main() -> Result<()> {
         Commands::Run(args) => {
             let cfg = Config::load(&args.config)?;
             let alerts = cfg.alerts.clone();
+            let mut reload = ReloadSignal::listen()?;
             let (bot_shutdown_tx, bot_shutdown_rx) = watch::channel(false);
 
             match cfg.role {
@@ -941,7 +930,7 @@ async fn main() -> Result<()> {
                         bot_shutdown_rx,
                     );
                     tracing::info!(metrics = %handle.metrics_addr, "hopguard exit running");
-                    run_signal_loop_exit(&args.config, &handle).await;
+                    run_signal_loop_exit(&args.config, &handle, &mut reload).await;
                     let _ = bot_shutdown_tx.send(true);
                     handle.shutdown();
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -955,7 +944,7 @@ async fn main() -> Result<()> {
                         bot_shutdown_rx,
                     );
                     tracing::info!(metrics = %handle.metrics_addr, "hopguard entry running");
-                    run_signal_loop_entry(&args.config, &handle).await;
+                    run_signal_loop_entry(&args.config, &handle, &mut reload).await;
                     let _ = bot_shutdown_tx.send(true);
                     handle.shutdown();
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -999,7 +988,14 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("exit_host is required for direct-mode probe"))?;
             let psk = cfg.psk_bytes()?;
             let (endpoints, _) = build_probe_endpoints(&cfg, &psk, true);
-            let results = probe_all_transports(host, &endpoints, &psk, &cfg.probe).await;
+            let results = probe_all_transports(
+                host,
+                &endpoints,
+                &psk,
+                &cfg.probe,
+                cfg.pool.split_send_size_bytes(),
+            )
+            .await;
             print!("{}", format_probe_table(&results));
             if results.iter().all(|r| !r.ok) {
                 return Err(anyhow!("all transports failed sustained-flow probe"));
@@ -1140,6 +1136,10 @@ async fn run_doctor(args: ProbeArgs) -> Result<()> {
         "  Pool size    : {} (max session age {}s)",
         cfg.pool.size, cfg.pool.max_session_age_secs
     );
+    match cfg.pool.split_send_size_kib {
+        Some(kib) => println!("  Send frame   : up to {kib} KiB"),
+        None => println!("  Send frame   : up to 16 KiB (default)"),
+    }
     if cfg.socks5.enabled {
         let auth_label = if cfg.socks5.username.is_some() {
             "auth enabled"
@@ -1152,6 +1152,19 @@ async fn run_doctor(args: ProbeArgs) -> Result<()> {
         );
     } else {
         println!("  SOCKS5       : disabled");
+    }
+    if cfg.http_proxy.enabled {
+        let auth_label = if cfg.http_proxy.username.is_some() {
+            "auth enabled"
+        } else {
+            "no auth"
+        };
+        println!(
+            "  HTTP proxy   : enabled (:{}, {})",
+            cfg.http_proxy.listen_port, auth_label
+        );
+    } else {
+        println!("  HTTP proxy   : disabled");
     }
     if !cfg.forwards.is_empty() {
         let fwds: Vec<String> = cfg
@@ -1332,7 +1345,14 @@ async fn run_doctor(args: ProbeArgs) -> Result<()> {
     } else {
         match cfg.exit_host.as_deref().filter(|h| !h.trim().is_empty()) {
             Some(host) => {
-                let res = probe_all_transports(host, &endpoints, &psk, &cfg.probe).await;
+                let res = probe_all_transports(
+                    host,
+                    &endpoints,
+                    &psk,
+                    &cfg.probe,
+                    cfg.pool.split_send_size_bytes(),
+                )
+                .await;
                 print!("{}", format_probe_table(&res));
                 println!("\n  Per-transport diagnosis:");
                 for r in &res {
@@ -1538,14 +1558,23 @@ impl Prompter {
     }
 
     fn ask_port(&mut self, prompt: &str, default_port: u16) -> Result<u16> {
+        self.ask_port_min(prompt, default_port, 1)
+    }
+
+    /// Like `ask_port`, but `0` is a valid answer meaning "disabled".
+    fn ask_optional_port(&mut self, prompt: &str, default_port: u16) -> Result<u16> {
+        self.ask_port_min(prompt, default_port, 0)
+    }
+
+    fn ask_port_min(&mut self, prompt: &str, default_port: u16, min: u16) -> Result<u16> {
         loop {
             let raw = self.read_line(&format!("{prompt} [{default_port}]: "))?;
             if raw.is_empty() {
                 return Ok(default_port);
             }
             match raw.parse::<u16>() {
-                Ok(p) if p > 0 => return Ok(p),
-                _ => println!("  Please enter a valid port number (1-65535)."),
+                Ok(p) if p >= min => return Ok(p),
+                _ => println!("  Please enter a valid port number ({min}-65535)."),
             }
         }
     }
@@ -1555,8 +1584,8 @@ impl Prompter {
         for ep in transports.iter_mut() {
             let label = match ep.kind {
                 TransportKind::TcpTls => "    tcp-tls port",
-                TransportKind::Wss => "    wss port (Cloudflare CDN compatible)",
-                TransportKind::WsMux => "    ws-mux port",
+                TransportKind::Wss => "    wss port",
+                TransportKind::WsMux => "    ws-mux port (Cloudflare CDN compatible)",
                 TransportKind::TcpMux => "    tcp-mux port",
             };
             ep.port = self.ask_port(label, ep.port)?;
@@ -2027,8 +2056,10 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
             } else {
                 bind_in.trim().to_string()
             };
-            let socks5_port = p.ask_port("  Local SOCKS5 listen port (0 to disable)", 1080)?;
-            let http_port = p.ask_port("  Local HTTP/CONNECT proxy port (0 to disable)", 8080)?;
+            let socks5_port =
+                p.ask_optional_port("  Local SOCKS5 listen port (0 to disable)", 1080)?;
+            let http_port =
+                p.ask_optional_port("  Local HTTP/CONNECT proxy port (0 to disable)", 8080)?;
             let keep_forwards = !tok.forwards.is_empty()
                 && p.ask_yes_no("  Also bind forwarded ports from Exit locally?", false)?;
 
@@ -2058,8 +2089,9 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                 );
                 println!("    [4] Change Exit / Entry host");
                 println!("    [5] Change tunnel transport ports");
-                println!("    [6] Cancel setup");
-                let fix = p.read_line("  Adjustment [1-6]: ")?;
+                println!("    [6] Change HTTP proxy listen port");
+                println!("    [7] Cancel setup");
+                let fix = p.read_line("  Adjustment [1-7]: ")?;
                 match fix.as_str() {
                     "1" => {
                         let port =
@@ -2086,8 +2118,12 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                     "5" => {
                         p.ask_transport_ports(&mut cfg.transports)?;
                     }
-                    "6" => return Err(anyhow!("setup cancelled by user")),
-                    _ => println!("  Please choose 1-6."),
+                    "6" => {
+                        cfg.http_proxy.listen_port =
+                            p.ask_port("  New HTTP proxy listen port", cfg.http_proxy.listen_port)?;
+                    }
+                    "7" => return Err(anyhow!("setup cancelled by user")),
+                    _ => println!("  Please choose 1-7."),
                 }
             }
         }
@@ -2204,15 +2240,11 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
             if cfg.socks5.enabled {
                 println!("\n  [BUILT-IN SOCKS5 CREDENTIALS (available on Entry)]");
                 println!("    Port     : {}/tcp", cfg.socks5.listen_port);
-                let s5_uri =
-                    if let (Some(u), Some(pw)) = (&cfg.socks5.username, &cfg.socks5.password) {
-                        println!("    Username : {u}");
-                        println!("    Password : {pw}");
-                        format!("socks5://{u}:{pw}@<ENTRY_IP>:{}", cfg.socks5.listen_port)
-                    } else {
-                        format!("socks5://<ENTRY_IP>:{}", cfg.socks5.listen_port)
-                    };
-                println!("    URL      : {s5_uri}");
+                if let (Some(u), Some(pw)) = (&cfg.socks5.username, &cfg.socks5.password) {
+                    println!("    Username : {u}");
+                    println!("    Password : {pw}");
+                }
+                println!("    URL      : {}", socks5_uri(&cfg, "<ENTRY_IP>"));
                 println!("    QR code  : run `hopguard qr --config {} --host <ENTRY_IP>` to scan from phone", args.output.display());
             }
             if cfg.http_proxy.enabled {
@@ -2221,16 +2253,8 @@ async fn run_setup_wizard(args: SetupArgs) -> Result<()> {
                 if let (Some(u), Some(pw)) = (&cfg.http_proxy.username, &cfg.http_proxy.password) {
                     println!("    Username : {u}");
                     println!("    Password : {pw}");
-                    println!(
-                        "    URL      : http://{u}:{pw}@<ENTRY_IP>:{}",
-                        cfg.http_proxy.listen_port
-                    );
-                } else {
-                    println!(
-                        "    URL      : http://<ENTRY_IP>:{}",
-                        cfg.http_proxy.listen_port
-                    );
                 }
+                println!("    URL      : {}", http_proxy_uri(&cfg, "<ENTRY_IP>"));
             }
             if !cfg.forwards.is_empty() {
                 println!("\n  [TRANSPARENT RELAY FORWARDS (Entry -> Exit target)]");
@@ -2322,40 +2346,81 @@ fn read_linux_nofile_soft_limit() -> Option<u64> {
     None
 }
 
+/// Builds a proxy URI, percent-encoding credentials so characters like `@` or `:` cannot break it.
+fn proxy_uri(
+    scheme: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    host: &str,
+    port: u16,
+) -> String {
+    fn encode(raw: &str) -> String {
+        raw.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    char::from(b).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+    let addr = format_bind_addr(host, port);
+    match (username, password) {
+        (Some(u), Some(p)) => format!("{scheme}://{}:{}@{addr}", encode(u), encode(p)),
+        _ => format!("{scheme}://{addr}"),
+    }
+}
+
+fn socks5_uri(cfg: &Config, host: &str) -> String {
+    proxy_uri(
+        "socks5",
+        cfg.socks5.username.as_deref(),
+        cfg.socks5.password.as_deref(),
+        host,
+        cfg.socks5.listen_port,
+    )
+}
+
+fn http_proxy_uri(cfg: &Config, host: &str) -> String {
+    proxy_uri(
+        "http",
+        cfg.http_proxy.username.as_deref(),
+        cfg.http_proxy.password.as_deref(),
+        host,
+        cfg.http_proxy.listen_port,
+    )
+}
+
+fn print_qr(title: &str, uri: &str) {
+    match qr::render_terminal_qr(uri) {
+        Ok(lines) => {
+            println!("    {title}");
+            for line in lines {
+                println!("    {line}");
+            }
+        }
+        Err(e) => println!("    No QR code: {e}. Copy the URL instead."),
+    }
+}
+
 fn print_client_qr_blocks(cfg: &Config, host: &str) {
     let mut printed = false;
     if cfg.socks5.enabled {
         printed = true;
-        let uri = if let (Some(u), Some(pw)) = (&cfg.socks5.username, &cfg.socks5.password) {
-            format!("socks5://{u}:{pw}@{host}:{}", cfg.socks5.listen_port)
-        } else {
-            format!("socks5://{host}:{}", cfg.socks5.listen_port)
-        };
+        let uri = socks5_uri(cfg, host);
         println!("\n  [CLIENT CONNECTION — BUILT-IN SOCKS5]");
         println!("    URL : {uri}");
-        if let Ok(lines) = qr::render_terminal_qr(&uri) {
-            println!("    Scan QR (v2rayNG / Shadowrocket / Hiddify / Nekobox):");
-            for line in lines {
-                println!("    {line}");
-            }
-        }
+        print_qr(
+            "Scan QR (v2rayNG / Shadowrocket / Hiddify / Nekobox):",
+            &uri,
+        );
     }
     if cfg.http_proxy.enabled {
         printed = true;
-        let uri = if let (Some(u), Some(pw)) = (&cfg.http_proxy.username, &cfg.http_proxy.password)
-        {
-            format!("http://{u}:{pw}@{host}:{}", cfg.http_proxy.listen_port)
-        } else {
-            format!("http://{host}:{}", cfg.http_proxy.listen_port)
-        };
+        let uri = http_proxy_uri(cfg, host);
         println!("\n  [CLIENT CONNECTION — BUILT-IN HTTP/CONNECT PROXY]");
         println!("    URL : {uri}");
-        if let Ok(lines) = qr::render_terminal_qr(&uri) {
-            println!("    Scan QR:");
-            for line in lines {
-                println!("    {line}");
-            }
-        }
+        print_qr("Scan QR:", &uri);
     }
     if !printed {
         println!(
@@ -2396,6 +2461,9 @@ async fn run_client_mode(args: ClientArgs) -> Result<()> {
     if let Some(pool_size) = args.pool_size {
         cfg.pool.size = pool_size;
     }
+    if let Some(kib) = args.split_send_kib {
+        cfg.pool.split_send_size_kib = Some(kib);
+    }
     if args.config.is_none() || args.metrics_addr != "127.0.0.1:9090" {
         cfg.metrics_addr = args.metrics_addr.clone();
     }
@@ -2412,6 +2480,11 @@ async fn run_client_mode(args: ClientArgs) -> Result<()> {
         println!("Saved client config to {}", save_path.display());
     }
 
+    let watch_path = args.config.as_deref().or(args.save.as_deref());
+    let mut reload = match watch_path {
+        Some(_) => Some(ReloadSignal::listen()?),
+        None => None,
+    };
     let handle = entry::start_entry(cfg.clone()).await?;
     let bind_display = cfg.bind_ip.as_deref().unwrap_or("127.0.0.1");
 
@@ -2471,8 +2544,8 @@ async fn run_client_mode(args: ClientArgs) -> Result<()> {
         "hopguard single-server client running"
     );
 
-    if let Some(watch_path) = args.config.as_deref().or(args.save.as_deref()) {
-        run_signal_loop_entry(watch_path, &handle).await;
+    if let (Some(watch_path), Some(reload)) = (watch_path, reload.as_mut()) {
+        run_signal_loop_entry(watch_path, &handle, reload).await;
     } else {
         wait_for_shutdown_signal().await;
     }
@@ -2480,6 +2553,33 @@ async fn run_client_mode(args: ClientArgs) -> Result<()> {
     handle.shutdown();
     tokio::time::sleep(Duration::from_millis(250)).await;
     Ok(())
+}
+
+/// SIGHUP listener. Created before the engine starts: the first connection can take several
+/// seconds, and until a handler exists `systemctl reload` would kill the process.
+struct ReloadSignal {
+    #[cfg(unix)]
+    sighup: tokio::signal::unix::Signal,
+}
+
+impl ReloadSignal {
+    fn listen() -> Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            sighup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .context("failed installing SIGHUP handler")?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            if self.sighup.recv().await.is_some() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    }
 }
 
 async fn wait_for_shutdown_signal() {
@@ -2498,60 +2598,78 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn run_signal_loop_exit(config_path: &Path, handle: &exit::ExitHandle) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut sighup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
-                _ = sigterm.recv() => break,
-                _ = sighup.recv() => {
-                    match Config::load(config_path) {
-                        Ok(new_cfg) => match handle.reload_config(new_cfg).await {
-                            Ok(msg) => tracing::info!("{msg}"),
-                            Err(e) => tracing::warn!(error = %e, "SIGHUP exit reload rejected"),
-                        },
-                        Err(e) => tracing::warn!(path = %config_path.display(), error = %e, "SIGHUP failed reading config"),
-                    }
-                }
+async fn run_signal_loop_exit(
+    config_path: &Path,
+    handle: &exit::ExitHandle,
+    reload: &mut ReloadSignal,
+) {
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = reload.recv() => {
+                let result = match Config::load(config_path) {
+                    Ok(new_cfg) => handle.reload_config(new_cfg).await,
+                    Err(e) => Err(e),
+                };
+                log_reload_result(config_path, result);
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (config_path, handle);
-        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
-async fn run_signal_loop_entry(config_path: &Path, handle: &entry::EntryHandle) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut sighup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
-                _ = sigterm.recv() => break,
-                _ = sighup.recv() => {
-                    match Config::load(config_path) {
-                        Ok(new_cfg) => match handle.reload_config(new_cfg).await {
-                            Ok(msg) => tracing::info!("{msg}"),
-                            Err(e) => tracing::warn!(error = %e, "SIGHUP entry reload rejected"),
-                        },
-                        Err(e) => tracing::warn!(path = %config_path.display(), error = %e, "SIGHUP failed reading config"),
-                    }
-                }
+async fn run_signal_loop_entry(
+    config_path: &Path,
+    handle: &entry::EntryHandle,
+    reload: &mut ReloadSignal,
+) {
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = reload.recv() => {
+                let result = match Config::load(config_path) {
+                    Ok(new_cfg) => handle.reload_config(new_cfg).await,
+                    Err(e) => Err(e),
+                };
+                log_reload_result(config_path, result);
             }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (config_path, handle);
-        let _ = tokio::signal::ctrl_c().await;
+}
+
+fn log_reload_result(config_path: &Path, result: Result<String>) {
+    match result {
+        Ok(msg) => tracing::info!("{msg}"),
+        Err(e) => tracing::warn!(
+            path = %config_path.display(),
+            error = format!("{e:#}"),
+            "SIGHUP reload rejected; keeping the running config"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_uri_encodes_credentials_and_brackets_ipv6() {
+        assert_eq!(
+            proxy_uri(
+                "socks5",
+                Some("sam"),
+                Some("p@ss:w/d%"),
+                "203.0.113.9",
+                1080
+            ),
+            "socks5://sam:p%40ss%3Aw%2Fd%25@203.0.113.9:1080"
+        );
+        assert_eq!(
+            proxy_uri("http", None, None, "2001:db8::1", 8081),
+            "http://[2001:db8::1]:8081"
+        );
     }
 }

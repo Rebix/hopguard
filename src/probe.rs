@@ -192,6 +192,7 @@ pub async fn probe_endpoint(
     endpoint: &TransportEndpoint,
     psk: &[u8; 32],
     cfg: &ProbeConfig,
+    split_send_size: Option<usize>,
 ) -> (ProbeResult, Option<MuxClient>) {
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let connect_res =
@@ -237,7 +238,7 @@ pub async fn probe_endpoint(
         }
     };
 
-    let mux = MuxClient::spawn(stream);
+    let mux = MuxClient::spawn(stream, split_send_size);
     let mut probe_stream = match tokio::time::timeout(timeout, mux.open_probe_stream()).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
@@ -301,10 +302,11 @@ pub async fn probe_all_transports(
     transports: &[TransportEndpoint],
     psk: &[u8; 32],
     cfg: &ProbeConfig,
+    split_send_size: Option<usize>,
 ) -> Vec<ProbeResult> {
     let futs = transports
         .iter()
-        .map(|ep| probe_endpoint(host, ep, psk, cfg));
+        .map(|ep| probe_endpoint(host, ep, psk, cfg, split_send_size));
     let mut results: Vec<ProbeResult> = futures::future::join_all(futs)
         .await
         .into_iter()

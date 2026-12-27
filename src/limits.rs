@@ -188,6 +188,50 @@ impl TrafficLimiter {
     }
 }
 
+/// One direction of a UDP flow: applies `max_kbps_per_conn` pacing and daily quota accounting.
+pub struct DatagramThrottle {
+    limiter: Arc<TrafficLimiter>,
+    bytes_per_sec: u64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl DatagramThrottle {
+    pub fn new(limiter: Arc<TrafficLimiter>) -> Self {
+        let bytes_per_sec = limiter.max_kbps_per_conn().saturating_mul(1024);
+        Self {
+            limiter,
+            bytes_per_sec,
+            tokens: (bytes_per_sec as f64).clamp(16.0 * 1024.0, 256.0 * 1024.0),
+            last_refill: Instant::now(),
+        }
+    }
+
+    /// Records one datagram, first waiting until earlier traffic has been paid for. A datagram
+    /// cannot be split, so it may take the balance below zero.
+    pub async fn admit(&mut self, bytes: usize) {
+        self.limiter.record_bytes(bytes as u64);
+        if self.bytes_per_sec == 0 {
+            return;
+        }
+        RateLimitedStream::<()>::refill(
+            &mut self.tokens,
+            &mut self.last_refill,
+            self.bytes_per_sec,
+        );
+        if self.tokens < 0.0 {
+            let wait = -self.tokens / self.bytes_per_sec as f64;
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            RateLimitedStream::<()>::refill(
+                &mut self.tokens,
+                &mut self.last_refill,
+                self.bytes_per_sec,
+            );
+        }
+        self.tokens -= bytes as f64;
+    }
+}
+
 /// Lightweight per-connection token-bucket rate limiter & daily quota tracker.
 /// Zero-overhead passthrough when `max_kbps == 0` and daily quota is disabled.
 pub struct RateLimitedStream<S> {

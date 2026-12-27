@@ -197,13 +197,20 @@ In `/etc/hopguard/config.toml`:
 [pool]
 size = 4                  # Valid range: 1..=16 (default: 2)
 max_session_age_secs = 300 # Proactively rotate sessions every 5 minutes
+split_send_size_kib = 64  # Optional. Valid range: 1..=64 (default: 16)
 ```
 
 **When to adjust `pool.size`:**
 - **`2` (default):** Clean or moderately filtered links.
 - **`4`–`8`:** Links experiencing per-flow CDN throttling, high packet jitter on single flows, or heavy concurrent user load.
 - **`8`–`16`:** Aggressive stateful shapers that throttle individual TCP sockets after a few hundred KB.
-- Restart `systemctl restart hopguard` after editing `config.toml`, or trigger an immediate rotation via `/api/rotate` or Telegram `/rotate`.
+
+**When to set `split_send_size_kib` (`--split-send-kib`):** this is the largest chunk of data packed into one tunnel frame. A larger value uses less CPU and can speed up fast links; if the network is the bottleneck you will see no difference.
+- It only affects what a node **sends**: the **Exit** value applies to downloads and the **Entry** value to uploads. The pairing token copies Exit's value to Entry.
+- Values above `64` are rejected, because HopGuard never sends more than 64 KiB at once.
+- `systemctl reload hopguard` applies it to **new** tunnel sessions only. In direct mode sessions rotate by themselves (`max_session_age_secs`). In reverse mode they do not, so the new value waits for the next reconnect: run `systemctl restart hopguard` to apply it now.
+
+**Applying other pool changes:** run `systemctl restart hopguard` after editing `config.toml`, or trigger an immediate rotation via `/api/rotate` or Telegram `/rotate`.
 
 ### Deterministic Port-Hopping (`[port_hop]`)
 
@@ -446,11 +453,16 @@ hopguard qr --config /etc/hopguard/config.toml --host YOUR_ENTRY_IP
 
 ```bash
 hopguard init exit \
-  --host YOUR_EXIT_IP \
-  --sni cdn.yourdomain.com \
+  --host cdn.yourdomain.com \
   --ws-host cdn.yourdomain.com \
   --forward 443:10443/tcp
 ```
+
+`--host` must be the **proxied (orange-cloud) domain**, because Entry connects to that name. With the server's real IP, traffic goes straight to Exit and skips the CDN.
+
+> **Only `ws-mux` works through a CDN.** `wss` and `tcp-tls` check that they are talking to Exit's own TLS certificate. A CDN replaces that certificate, so HopGuard refuses the connection, exactly as it would refuse an interceptor. HopGuard then picks `ws-mux` by itself. The CDN port must be one it supports (`8080` is fine for Cloudflare).
+>
+> `ws-mux` does not encrypt traffic itself. Use it for traffic that is already encrypted, such as Xray, WireGuard or HTTPS.
 
 ### Zero-Downtime `SIGHUP` Hot-Reload
 
@@ -461,6 +473,12 @@ sudo systemctl reload hopguard
 # or: sudo kill -HUP $(pidof hopguard)
 ```
 
+- Reload Exit first when you add or change a forward: Exit only accepts targets from its own `[[forwards]]`.
+- Active TCP connections stay up. Changing or removing a UDP forward ends the flows on that forward.
+- On Entry, a reload also applies new SOCKS5 / HTTP proxy passwords and `[pool]` settings.
+- If a new port cannot be opened, the reload is cancelled and the previous forwards keep running. Check `journalctl -u hopguard`.
+- Settings that need a restart (such as `psk`, `[limits]`, `[port_hop]` or listen ports of the proxies) are named in the log line as `restart to apply: ...`.
+
 ### Per-IP Connection Cap, Per-Connection Rate Limit & Daily Quota (`[limits]`)
 
 ```toml
@@ -469,6 +487,8 @@ max_conns_per_ip = 32      # 0 = unlimited
 max_kbps_per_conn = 4096   # KiB/s per connection (0 = unlimited)
 max_daily_gb = 100         # Total UTC daily GiB cap on Entry (0 = unlimited)
 ```
+
+The limits cover TCP forwards, UDP forwards and both proxies. For UDP, each client address and port counts as one connection. The daily quota is checked when a connection opens, so one that is already open can go past it.
 
 ---
 
@@ -497,4 +517,4 @@ Do you only have **one foreign Exit VPS** and no domestic relay server? **Single
    hopguard client --config client.toml
    ```
    *(You can also choose `[3] Client (Single-Server Mode)` directly inside `hopguard setup`.)*
-3. Point your browser, Windows/Linux system proxy, or app at **`127.0.0.1:1080` (SOCKS5)** or **`127.0.0.1:8080` (HTTP)** using username `sam` and your chosen password. Every packet between your computer and the Exit VPS travels inside HopGuard's encrypted TLS 1.3 / WSS / port-hopping tunnel.
+3. Point your browser, Windows/Linux system proxy, or app at **`127.0.0.1:1080` (SOCKS5)** or **`127.0.0.1:8080` (HTTP)** using username `sam` and your chosen password. (On `127.0.0.1` the HTTP proxy also works without a login; with `--bind 0.0.0.0` the login is always required.) Every packet between your computer and the Exit VPS travels inside HopGuard's encrypted TLS 1.3 / WSS / port-hopping tunnel.

@@ -923,7 +923,7 @@ async fn test_web_dashboard_control_api_csrf_and_allowlist() {
     let stream = transport::connect_and_auth("127.0.0.1", &exit_node.bound_transports[0], &key)
         .await
         .unwrap();
-    let mux = MuxClient::spawn(stream);
+    let mux = MuxClient::spawn(stream, None);
     let mut denied_stream = mux
         .open_forward_stream("127.0.0.1", forbidden_echo.port())
         .await

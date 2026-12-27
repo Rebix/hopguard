@@ -103,7 +103,7 @@ HopGuard eliminates all of these in one static binary:
 | **Active-Probe Decoy** | Unauthenticated or malformed connections receive `HTTP/1.1 404 Not Found` before disconnect |
 | **Guided Setup Wizard** | `hopguard setup` (`wizard`) walks beginners through Exit/Entry, SOCKS5, presets, live port-conflict checks, and systemd install |
 | **Built-in SOCKS5 & HTTP Proxy** | Authenticated RFC 1928/1929 SOCKS5 (`--socks5-port 1080`) + HTTP/HTTPS `CONNECT` proxy (`--http-proxy-port 8081`) with RFC 6890 SSRF blocking — zero external proxy needed |
-| **Cloudflare CDN WS Fronting** | `--ws-host cdn.yourdomain.com` injects custom HTTP `Host:` headers on `ws-mux`/`wss` upgrades for Cloudflare/Arvan/Gcore CDN traversal |
+| **Cloudflare CDN WS Fronting** | `--ws-host cdn.yourdomain.com` sets a custom HTTP `Host:` header so `ws-mux` can pass through Cloudflare/Arvan/Gcore |
 | **Zero-Downtime `SIGHUP` Reload** | `systemctl reload hopguard` / `kill -HUP` live-updates `[[forwards]]` and `backup_exits` without dropping active user tunnels |
 | **Terminal QR Codes (`hopguard qr`)** | Zero-dependency ISO/IEC 18004 Unicode half-block QR codes for `socks5://` and `http://` URIs (scan directly in `v2rayNG`, `Shadowrocket`, `Hiddify`, `Nekobox`) |
 | **Per-IP & Bandwidth Limits** | `[limits]` enforces `max_conns_per_ip` (RAII leak-free), `max_kbps_per_conn` token-bucket throttling, and `max_daily_gb` UTC quota caps |
@@ -244,10 +244,11 @@ HopGuard solves cross-border connectivity in **both** models — with or without
    # Print scannable phone QR codes on Entry:
    hopguard qr --config /etc/hopguard/config.toml --host YOUR_ENTRY_IP
    ```
-3. **Cloudflare CDN / Domain-Fronted WebSockets (`--ws-host`):** Route `ws-mux`/`wss` through Cloudflare (or Arvan/Gcore) with a custom HTTP `Host:` header:
+3. **Cloudflare CDN / Domain-Fronted WebSockets (`--ws-host`):** Route `ws-mux` through Cloudflare (or Arvan/Gcore) by using your proxied domain as the Exit host:
    ```bash
-   hopguard init exit --host YOUR_EXIT_IP --sni cdn.yourdomain.com --ws-host cdn.yourdomain.com --forward 443:10443/tcp
+   hopguard init exit --host cdn.yourdomain.com --ws-host cdn.yourdomain.com --forward 443:10443/tcp
    ```
+   Only `ws-mux` can cross a CDN (`wss` and `tcp-tls` insist on Exit's own certificate), and it does not encrypt by itself, so carry already-encrypted traffic such as Xray or WireGuard. See [the guide](docs/GUIDE.md#cloudflare-cdn--domain-fronted-websocket-host-header---ws-host).
 4. **Multi-Exit Failover (`--backup-exit IP`):** Pass one or more `--backup-exit` hosts so Entry automatically migrates traffic to a healthy backup Exit if the primary server goes dark or gets blackholed:
    ```bash
    hopguard init exit --host PRIMARY_IP --backup-exit BACKUP_1_IP --backup-exit BACKUP_2_IP --forward 443:10443/tcp
@@ -333,7 +334,7 @@ Pass `--telegram-token` and `--telegram-chat-id` during `init` (or configure `[a
 | `hopguard init exit [--host IP] [--mode direct\|reverse] [--entry-host IP] [--backup-exit IP]... [--forward SPEC]... [--tls-port PORT --wss-port PORT --ws-port PORT --tcp-port PORT] [--socks5-port PORT --socks5-user U --socks5-pass P] [--http-proxy-port PORT --http-proxy-user U --http-proxy-pass P] [--sni DOMAIN] [--ws-host DOMAIN] [--max-conns-per-ip N] [--max-kbps-per-conn KBPS] [--max-daily-gb GB] [--pool-size N] [--split-send-kib KIB] [--port-hop] [--hop-base-port PORT] [--hop-span SPAN] [--hop-interval SECS] [--metrics-addr ADDR] [--telegram-token TOK --telegram-chat-id ID] [--output PATH] [--dry-run]` | Generate Exit (External Server) config and `hg1://` pairing token |
 | `hopguard init entry --token <hg1://...> [--backup-exit IP]... [--pool-size N] [--split-send-kib KIB] [--max-conns-per-ip N] [--max-kbps-per-conn KBPS] [--max-daily-gb GB] [--metrics-addr ADDR] [--telegram-token TOK --telegram-chat-id ID] [--output PATH] [--dry-run]` | Generate Entry (Internal Server) config from `hg1://` pairing token |
 | `hopguard [--log-file PATH --log-max-mb 10 --log-max-files 5] run --config <PATH>` | Run the HopGuard daemon (`entry` or `exit`; supports `SIGHUP` zero-downtime hot-reload) |
-| `hopguard client <hg1://...> [--socks5-port 1080] [--http-proxy-port 8080] [--bind 127.0.0.1] [--pool-size N] [--keep-forwards] [--save PATH] [--dry-run]` | Single-Server Client Mode: connect PC/laptop/router directly to 1 Exit VPS without a 2nd relay server (alias: `connect`) |
+| `hopguard client <hg1://...> [--socks5-port 1080] [--http-proxy-port 8080] [--bind 127.0.0.1] [--pool-size N] [--split-send-kib KIB] [--keep-forwards] [--save PATH] [--dry-run]` | Single-Server Client Mode: connect PC/laptop/router directly to 1 Exit VPS without a 2nd relay server (alias: `connect`) |
 | `hopguard qr [--config PATH] [--host ENTRY_IP]` | Print shareable `socks5://` / `http://` client URIs and scannable terminal QR codes |
 | `hopguard ui [--addr 127.0.0.1:9090]` | Launch 3-tab `ratatui` TUI connected to metrics endpoint (alias: `top`) |
 | `hopguard doctor [--config PATH \| --token hg1://...]` | Run 6-step automated config, clock, BBR, local port-conflict, and cutoff diagnostics |

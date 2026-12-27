@@ -1,9 +1,9 @@
-use crate::config::{ForwardRule, TransportKind};
+use crate::config::{strip_ipv6_brackets, ForwardRule, TransportKind};
 use crate::probe::ProbeResult;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -409,6 +409,22 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+/// A web page can point its own domain at 127.0.0.1 (DNS rebinding) and then read this server as
+/// "same origin". Its requests still carry that domain in `Host`, so only local names are trusted.
+fn is_local_host_header(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim) else {
+        return true; // Browsers always send Host; minimal HTTP/1.0 tools may not.
+    };
+    if let Ok(sock) = host.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    if let Ok(ip) = strip_ipv6_brackets(host).parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    let name = host.split(':').next().unwrap_or("");
+    name.eq_ignore_ascii_case("localhost")
+}
+
 fn is_valid_api_post(req: &HttpRequest) -> std::result::Result<(), (&'static str, &'static str)> {
     if let Some(ref sfs) = req.sec_fetch_site {
         if sfs.eq_ignore_ascii_case("cross-site") {
@@ -625,9 +641,16 @@ pub async fn spawn_metrics_server(
                             }
                         };
 
+                        let trusted_host = !bound.ip().is_loopback()
+                            || is_local_host_header(req.host.as_deref());
                         let path = req.path.split('?').next().unwrap_or(&req.path);
 
                         let (status_line, content_type, resp_body) = match (req.method.as_str(), path) {
+                            ("POST", _) if !trusted_host => (
+                                "HTTP/1.1 403 Forbidden",
+                                "application/json",
+                                "{\"ok\":false,\"error\":\"open this dashboard as localhost or 127.0.0.1\"}".to_string(),
+                            ),
                             ("GET", "/") => (
                                 "HTTP/1.1 200 OK",
                                 "text/html; charset=utf-8",
@@ -640,7 +663,7 @@ pub async fn spawn_metrics_server(
                             ),
                             ("GET", "/status") => {
                                 let mut snap = metrics.snapshot().await;
-                                if !bound.ip().is_loopback() {
+                                if !bound.ip().is_loopback() || !trusted_host {
                                     snap.pairing_token = None;
                                 }
                                 let json = serde_json::to_string_pretty(&snap)

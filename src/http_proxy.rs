@@ -1,3 +1,4 @@
+use crate::config::MAX_TARGET_HOST_LEN;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -15,6 +16,8 @@ pub enum HttpProxyRequest {
     Connect {
         target_host: String,
         target_port: u16,
+        /// Tunnel bytes the client sent right behind its request headers.
+        trailing_bytes: Vec<u8>,
     },
     /// Plain HTTP proxy request (`GET http://host[:port]/path HTTP/1.1`), carrying
     /// the rewritten origin-form HTTP request bytes ready to forward upstream.
@@ -65,6 +68,16 @@ fn verify_basic_proxy_auth(headers: &str, expected_user: &str, expected_pass: &s
 }
 
 fn parse_authority(authority: &str, default_port: Option<u16>) -> Result<(String, u16)> {
+    let (host, port) = split_authority(authority, default_port)?;
+    if host.is_empty() || host.len() > MAX_TARGET_HOST_LEN {
+        return Err(anyhow!(
+            "target host must be 1 to {MAX_TARGET_HOST_LEN} bytes"
+        ));
+    }
+    Ok((host, port))
+}
+
+fn split_authority(authority: &str, default_port: Option<u16>) -> Result<(String, u16)> {
     let auth = authority.trim();
     if auth.is_empty() {
         return Err(anyhow!("empty HTTP proxy target authority"));
@@ -134,24 +147,47 @@ pub fn parse_http_proxy_head(
         return Ok(HttpProxyOutcome::Authorized(HttpProxyRequest::Connect {
             target_host,
             target_port,
+            trailing_bytes: trailing,
         }));
     }
 
     // Plain HTTP absolute-URI proxy request: e.g. GET http://example.com:8080/path?q=1 HTTP/1.1
     let without_scheme = uri
-        .strip_prefix("http://")
-        .or_else(|| uri.strip_prefix("HTTP://"))
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        .map(|_| &uri[7..])
         .ok_or_else(|| anyhow!("plain HTTP proxy requires absolute http:// URI or CONNECT"))?;
-    let (authority, path_part) = match without_scheme.find('/') {
-        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
-        None => (without_scheme, "/"),
+    let without_fragment = without_scheme.split('#').next().unwrap_or("");
+    let (authority, path_part) = match without_fragment.find(['/', '?']) {
+        Some(idx) => without_fragment.split_at(idx),
+        None => (without_fragment, "/"),
     };
     let (target_host, target_port) = parse_authority(authority, Some(80))?;
 
-    // Rewrite request into standard origin-form, stripping hop-by-hop Proxy-* headers.
+    // Only this first request is parsed and routed; everything after it is relayed as raw bytes.
+    // So the origin must close after one response. On a kept-alive connection the client's next
+    // request, proxy password included, would go to this origin even if meant for another host.
+    let headers: Vec<(&str, &str)> = lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim(), v.trim()))
+        .collect();
+    let is_upgrade = headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("upgrade"))
+        && headers.iter().any(|(n, v)| {
+            n.eq_ignore_ascii_case("connection")
+                && v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        });
+
+    // Rewrite request into standard origin-form, stripping hop-by-hop headers.
     let mut rewritten = String::with_capacity(head_str.len() + 32);
     rewritten.push_str(method);
     rewritten.push(' ');
+    if path_part.starts_with('?') {
+        rewritten.push('/');
+    }
     rewritten.push_str(path_part);
     rewritten.push(' ');
     rewritten.push_str(version);
@@ -162,15 +198,17 @@ pub fn parse_http_proxy_head(
         if line.is_empty() {
             continue;
         }
-        if let Some((name, val)) = line.split_once(':') {
+        if let Some((name, _)) = line.split_once(':') {
             let n = name.trim();
-            if n.eq_ignore_ascii_case("proxy-authorization") {
-                continue;
-            }
-            if n.eq_ignore_ascii_case("proxy-connection") {
-                rewritten.push_str("Connection:");
-                rewritten.push_str(val);
-                rewritten.push_str("\r\n");
+            if [
+                "proxy-authorization",
+                "proxy-connection",
+                "connection",
+                "keep-alive",
+            ]
+            .iter()
+            .any(|hop| n.eq_ignore_ascii_case(hop))
+            {
                 continue;
             }
             if n.eq_ignore_ascii_case("host") {
@@ -181,12 +219,22 @@ pub fn parse_http_proxy_head(
         rewritten.push_str("\r\n");
     }
     if !has_host {
-        if target_port == 80 {
-            rewritten.push_str(&format!("Host: {target_host}\r\n"));
+        let host = if target_host.contains(':') {
+            format!("[{target_host}]")
         } else {
-            rewritten.push_str(&format!("Host: {target_host}:{target_port}\r\n"));
+            target_host.clone()
+        };
+        if target_port == 80 {
+            rewritten.push_str(&format!("Host: {host}\r\n"));
+        } else {
+            rewritten.push_str(&format!("Host: {host}:{target_port}\r\n"));
         }
     }
+    rewritten.push_str(if is_upgrade {
+        "Connection: Upgrade\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
     rewritten.push_str("\r\n");
 
     Ok(HttpProxyOutcome::Authorized(HttpProxyRequest::PlainHttp {
@@ -236,11 +284,19 @@ pub async fn negotiate_http_proxy(
             scan_from = buf.len();
         };
 
-        let head_str = std::str::from_utf8(&buf[..header_end])
-            .context("HTTP proxy request headers are not valid UTF-8")?;
         let trailing = buf[header_end + 4..].to_vec();
+        let parsed = std::str::from_utf8(&buf[..header_end])
+            .context("HTTP proxy request headers are not valid UTF-8")
+            .and_then(|head| parse_http_proxy_head(head, trailing, auth));
+        let outcome = match parsed {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let _ = send_http_proxy_error(stream, 400, "Bad Request").await;
+                return Err(e);
+            }
+        };
 
-        match parse_http_proxy_head(head_str, trailing, auth)? {
+        match outcome {
             HttpProxyOutcome::AuthRequired => {
                 let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                             Proxy-Authenticate: Basic realm=\"HopGuard\"\r\n\
@@ -300,6 +356,7 @@ mod tests {
             HttpProxyOutcome::Authorized(HttpProxyRequest::Connect {
                 target_host: "example.com".to_string(),
                 target_port: 443,
+                trailing_bytes: vec![],
             })
         );
 
@@ -314,6 +371,7 @@ mod tests {
             HttpProxyOutcome::Authorized(HttpProxyRequest::Connect {
                 target_host: "2606:4700:4700::1111".to_string(),
                 target_port: 443,
+                trailing_bytes: vec![],
             })
         );
     }
@@ -342,9 +400,59 @@ mod tests {
                 let text = String::from_utf8(rewritten_head).unwrap();
                 assert!(text.starts_with("GET /hello?x=1 HTTP/1.1\r\n"));
                 assert!(!text.contains("Proxy-Authorization"));
-                assert!(text.contains("Connection: keep-alive\r\n"));
+                assert!(!text.to_ascii_lowercase().contains("keep-alive"));
+                assert!(text.ends_with("\r\nConnection: close\r\n\r\n"));
             }
             other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    fn plain_head(raw: &str) -> (String, u16, String) {
+        match parse_http_proxy_head(raw, vec![], None).unwrap() {
+            HttpProxyOutcome::Authorized(HttpProxyRequest::PlainHttp {
+                target_host,
+                target_port,
+                rewritten_head,
+                ..
+            }) => (
+                target_host,
+                target_port,
+                String::from_utf8(rewritten_head).unwrap(),
+            ),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_http_keeps_websocket_upgrades() {
+        let (_, _, head) = plain_head(
+            "GET http://a.test/ws HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade",
+        );
+        assert!(head.contains("Upgrade: websocket\r\n"));
+        assert!(head.contains("\r\nConnection: Upgrade\r\n"));
+        assert!(!head.contains("close"));
+    }
+
+    #[test]
+    fn plain_http_parses_uri_edge_cases() {
+        let (host, port, head) = plain_head("GET HtTp://a.test?x=1#frag HTTP/1.1");
+        assert_eq!((host.as_str(), port), ("a.test", 80));
+        assert!(head.starts_with("GET /?x=1 HTTP/1.1\r\n"));
+
+        let (host, port, head) = plain_head("GET http://[2606:4700::1]:81/ HTTP/1.1");
+        assert_eq!((host.as_str(), port), ("2606:4700::1", 81));
+        assert!(head.contains("Host: [2606:4700::1]:81\r\n"));
+    }
+
+    #[test]
+    fn rejects_hosts_the_tunnel_header_cannot_carry() {
+        let long = "a".repeat(MAX_TARGET_HOST_LEN + 1);
+        for raw in [
+            format!("CONNECT {long}:443 HTTP/1.1"),
+            format!("GET http://{long}/ HTTP/1.1"),
+            "GET http:///path HTTP/1.1".to_string(),
+        ] {
+            assert!(parse_http_proxy_head(&raw, vec![], None).is_err(), "{raw}");
         }
     }
 }

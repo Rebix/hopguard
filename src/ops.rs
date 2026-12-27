@@ -212,12 +212,17 @@ fn sanitize_systemd_arg(val: &str) -> Result<String> {
     if val.contains('\r') || val.contains('\n') || val.contains('\0') {
         return Err(anyhow!("invalid newline/NUL in systemd unit path"));
     }
-    Ok(val.replace('"', "\\\""))
+    // systemd expands `%` specifiers even inside quotes.
+    Ok(val
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%"))
 }
 
 pub fn generate_systemd_unit(bin_path: &str, config_path: &str) -> Result<String> {
     let bin = sanitize_systemd_arg(bin_path)?;
-    let cfg = sanitize_systemd_arg(config_path)?;
+    // Arguments, unlike the program path, also get `$` variables expanded.
+    let cfg = sanitize_systemd_arg(config_path)?.replace('$', "$$");
     Ok(format!(
         "[Unit]\n\
          Description=HopGuard Synchronized Dual-Hop Tunnel\n\
@@ -284,7 +289,15 @@ fn install_dropin_best_effort(path: &Path, content: &str) -> bool {
 }
 
 pub fn install_systemd_service(bin_path: &str, config_path: &str, apply: bool) -> Result<String> {
-    let unit = generate_systemd_unit(bin_path, config_path)?;
+    // The service starts in `/`, so relative paths from the user's shell must be resolved now.
+    let resolve = |p: &str| {
+        if cfg!(target_os = "linux") {
+            std::path::absolute(p).map_or_else(|_| p.into(), |a| a.to_string_lossy().into_owned())
+        } else {
+            p.to_string()
+        }
+    };
+    let unit = generate_systemd_unit(&resolve(bin_path), &resolve(config_path))?;
     if !apply || !cfg!(target_os = "linux") {
         return Ok(unit);
     }
@@ -303,10 +316,17 @@ pub fn install_systemd_service(bin_path: &str, config_path: &str, apply: bool) -
         return Err(anyhow!("systemctl daemon-reload failed"));
     }
     let enable = Command::new("systemctl")
-        .args(["enable", "--now", "hopguard.service"])
+        .args(["enable", "hopguard.service"])
         .status()?;
     if !enable.success() {
-        return Err(anyhow!("systemctl enable --now hopguard.service failed"));
+        return Err(anyhow!("systemctl enable hopguard.service failed"));
+    }
+    // `enable --now` leaves a running service on its old config and binary.
+    let restart = Command::new("systemctl")
+        .args(["restart", "hopguard.service"])
+        .status()?;
+    if !restart.success() {
+        return Err(anyhow!("systemctl restart hopguard.service failed"));
     }
 
     let mut summary = format!("Installed and started {}", unit_path.display());
@@ -534,6 +554,21 @@ pub fn spawn_telegram_alert(alerts: &AlertConfig, message: String) {
 mod tests {
     use super::*;
     use tracing_subscriber::fmt::MakeWriter;
+
+    #[test]
+    fn systemd_unit_escapes_specifiers_and_resolves_relative_paths() {
+        let unit = generate_systemd_unit("/opt/50%/hopguard", "/etc/a$HOME\\b.toml").unwrap();
+        assert!(
+            unit.contains(r#"ExecStart="/opt/50%%/hopguard" run --config "/etc/a$$HOME\\b.toml""#)
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let cwd = std::env::current_dir().unwrap();
+            let unit = install_systemd_service("/bin/hopguard", "my.toml", false).unwrap();
+            assert!(unit.contains(&format!("{}/my.toml", cwd.display())));
+        }
+    }
 
     #[test]
     fn systemd_unit_and_log_retention_configs_contain_hardening_directives() {

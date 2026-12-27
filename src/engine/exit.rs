@@ -1,9 +1,13 @@
+use super::entry::restart_only_changes;
 use crate::auth::ReplayCache;
 use crate::config::{
-    Config, ForwardProto, ForwardRule, Socks5Config, TransportEndpoint, TransportKind, TunnelMode,
+    strip_ipv6_brackets, Config, ForwardProto, ForwardRule, Socks5Config, TransportEndpoint,
+    TransportKind, TunnelMode,
 };
 use crate::metrics::{spawn_metrics_server, SharedMetrics};
-use crate::mux::{read_udp_frame, run_mux_server, write_udp_frame, StreamHeader, MAX_UDP_PAYLOAD};
+use crate::mux::{
+    read_udp_frame, run_mux_server, write_udp_frame, SplitSendSize, StreamHeader, MAX_UDP_PAYLOAD,
+};
 use crate::probe::handle_probe_stream;
 use crate::socks5;
 use crate::transport::{self, BoxedStream, TransportAcceptor};
@@ -145,7 +149,9 @@ pub struct ExitHandle {
     pub active_hop_port: Option<u16>,
     pub metrics_addr: SocketAddr,
     pub metrics: Arc<SharedMetrics>,
+    startup_cfg: Arc<Config>,
     allowed_forwards: Arc<RwLock<Vec<ForwardRule>>>,
+    split_send: SplitSendSize,
     shutdown_tx: watch::Sender<bool>,
     transport_shutdowns: TransportShutdownMap,
 }
@@ -161,7 +167,10 @@ impl ExitHandle {
         if !new_cfg.role.is_exit() {
             return Err(anyhow!("cannot reload exit with non-exit config"));
         }
-        crate::mux::set_split_send_size(new_cfg.pool.split_send_size_bytes());
+        if new_cfg.mode != self.startup_cfg.mode {
+            return Err(anyhow!("changing `mode` needs a restart"));
+        }
+        self.split_send.set(new_cfg.pool.split_send_size_bytes());
         let count = new_cfg.forwards.len();
         {
             let mut guard = self
@@ -174,7 +183,15 @@ impl ExitHandle {
         self.metrics
             .set_backup_exits(new_cfg.backup_exits.clone())
             .await;
-        let msg = format!("hot-reloaded exit allowlist ({count} forward rules)");
+        let mut msg = format!("hot-reloaded exit allowlist ({count} forward rules)");
+        let pending = restart_only_changes(&self.startup_cfg, &new_cfg);
+        if pending.is_empty() {
+            if let Ok(tok) = new_cfg.encode_token() {
+                self.metrics.set_pairing_token(Some(tok)).await;
+            }
+        } else {
+            msg.push_str(&format!("; restart to apply: {}", pending.join(", ")));
+        }
         self.metrics.push_event(msg.clone()).await;
         Ok(msg)
     }
@@ -240,6 +257,7 @@ struct TransportLoopArgs {
     metrics: Arc<SharedMetrics>,
     allowed_forwards: Arc<RwLock<Vec<ForwardRule>>>,
     socks5_cfg: Arc<Socks5Config>,
+    split_send: SplitSendSize,
     replay_cache: Arc<ReplayCache>,
     pre_auth_sem: Arc<Semaphore>,
     global_rx: watch::Receiver<bool>,
@@ -252,13 +270,14 @@ async fn serve_authenticated_mux(
     metrics: Arc<SharedMetrics>,
     allowed_forwards: Arc<RwLock<Vec<ForwardRule>>>,
     socks5_cfg: Arc<Socks5Config>,
+    split_send_size: Option<usize>,
     mut global_rx: watch::Receiver<bool>,
     mut session_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mux_global_rx = global_rx.clone();
     let mux_session_rx = session_rx.clone();
 
-    let mux_fut = run_mux_server(stream, move |hdr, mut mux_stream| {
+    let mux_fut = run_mux_server(stream, split_send_size, move |hdr, mut mux_stream| {
         let metrics = Arc::clone(&metrics);
         let allowed = Arc::clone(&allowed_forwards);
         let socks5_cfg = Arc::clone(&socks5_cfg);
@@ -295,7 +314,7 @@ async fn serve_authenticated_mux(
                         _ = wait_shutdown(&mut stream_global_rx) => return,
                         _ = wait_shutdown(&mut stream_t_rx) => return,
                         res = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
-                            let mut addrs = tokio::net::lookup_host((target_host.as_str(), target_port)).await?;
+                            let mut addrs = tokio::net::lookup_host((strip_ipv6_brackets(&target_host), target_port)).await?;
                             let addr = addrs.next().ok_or_else(|| {
                                 std::io::Error::new(
                                     std::io::ErrorKind::AddrNotAvailable,
@@ -343,10 +362,13 @@ async fn serve_authenticated_mux(
                     let c2s = async move {
                         let mut mux_buf = Vec::with_capacity(2048);
                         while let Ok(n) = read_udp_frame(&mut mux_r, &mut mux_buf).await {
-                            last_c2s.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            if udp_tx.send(&mux_buf[..n]).await.is_err() {
-                                break;
+                            // A refused or oversized datagram is packet loss, not the end of the
+                            // flow; the idle timer ends a flow that stays broken.
+                            if let Err(e) = udp_tx.send(&mux_buf[..n]).await {
+                                tracing::debug!(error = %e, "exit udp send failed");
+                                continue;
                             }
+                            last_c2s.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                             metrics_tx.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
                         }
                     };
@@ -369,6 +391,9 @@ async fn serve_authenticated_mux(
                                     if matches!(
                                         e.kind(),
                                         std::io::ErrorKind::ConnectionReset
+                                            | std::io::ErrorKind::ConnectionRefused
+                                            | std::io::ErrorKind::HostUnreachable
+                                            | std::io::ErrorKind::NetworkUnreachable
                                             | std::io::ErrorKind::Interrupted
                                             | std::io::ErrorKind::WouldBlock
                                     ) =>
@@ -420,7 +445,7 @@ async fn serve_authenticated_mux(
                         _ = wait_shutdown(&mut stream_t_rx) => return,
                         res = tokio::time::timeout(
                             UPSTREAM_CONNECT_TIMEOUT,
-                            TcpStream::connect((target_host.as_str(), target_port)),
+                            TcpStream::connect((strip_ipv6_brackets(&target_host), target_port)),
                         ) => res,
                     };
 
@@ -595,6 +620,7 @@ fn spawn_transport_loop(acceptor: TransportAcceptor, mut args: TransportLoopArgs
                     let metrics = Arc::clone(&args.metrics);
                     let allowed_forwards = Arc::clone(&args.allowed_forwards);
                     let socks5_cfg = Arc::clone(&args.socks5_cfg);
+                    let split_send = args.split_send.clone();
                     let replay_cache = Arc::clone(&args.replay_cache);
                     let mut sess_global_rx = args.global_rx.clone();
                     let mut sess_t_rx = args.session_rx.clone();
@@ -628,6 +654,7 @@ fn spawn_transport_loop(acceptor: TransportAcceptor, mut args: TransportLoopArgs
                             metrics,
                             allowed_forwards,
                             socks5_cfg,
+                            split_send.get(),
                             sess_global_rx,
                             sess_t_rx,
                         )
@@ -668,6 +695,7 @@ async fn bind_hop_listener(
     metrics: &Arc<SharedMetrics>,
     allowed_forwards: &Arc<RwLock<Vec<ForwardRule>>>,
     socks5_cfg: &Arc<Socks5Config>,
+    split_send: &SplitSendSize,
     replay_cache: &Arc<ReplayCache>,
     pre_auth_sem: &Arc<Semaphore>,
     global_rx: &watch::Receiver<bool>,
@@ -699,6 +727,7 @@ async fn bind_hop_listener(
             metrics: Arc::clone(metrics),
             allowed_forwards: Arc::clone(allowed_forwards),
             socks5_cfg: Arc::clone(socks5_cfg),
+            split_send: split_send.clone(),
             replay_cache: Arc::clone(replay_cache),
             pre_auth_sem: Arc::clone(pre_auth_sem),
             global_rx: global_rx.clone(),
@@ -726,7 +755,8 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
     if !cfg.role.is_exit() {
         return Err(anyhow!("start_exit called with non-exit config"));
     }
-    crate::mux::set_split_send_size(cfg.pool.split_send_size_bytes());
+    let cfg = Arc::new(cfg);
+    let split_send = SplitSendSize::new(cfg.pool.split_send_size_bytes());
 
     let psk = cfg.psk_bytes()?;
     let metrics = SharedMetrics::new("exit");
@@ -809,6 +839,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
             let metrics = Arc::clone(&metrics);
             let allowed_forwards = Arc::clone(&allowed_forwards);
             let socks5_cfg = Arc::clone(&socks5_cfg);
+            let split_send = split_send.clone();
             let live_sessions = Arc::clone(&live_sessions);
             let mut rx = shutdown_rx.clone();
 
@@ -885,6 +916,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
                                 Arc::clone(&metrics),
                                 Arc::clone(&allowed_forwards),
                                 Arc::clone(&socks5_cfg),
+                                split_send.get(),
                                 rx.clone(),
                                 t_rx.clone(),
                             )
@@ -937,7 +969,9 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
             active_hop_port: None,
             metrics_addr,
             metrics,
+            startup_cfg: cfg,
             allowed_forwards,
+            split_send,
             shutdown_tx,
             transport_shutdowns,
         });
@@ -968,6 +1002,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
                 metrics: Arc::clone(&metrics),
                 allowed_forwards: Arc::clone(&allowed_forwards),
                 socks5_cfg: Arc::clone(&socks5_cfg),
+                split_send: split_send.clone(),
                 replay_cache: Arc::clone(&replay_cache),
                 pre_auth_sem: Arc::clone(&pre_auth_sem),
                 global_rx: shutdown_rx.clone(),
@@ -999,6 +1034,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
             &metrics,
             &allowed_forwards,
             &socks5_cfg,
+            &split_send,
             &replay_cache,
             &pre_auth_sem,
             &shutdown_rx,
@@ -1017,6 +1053,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
                 &metrics,
                 &allowed_forwards,
                 &socks5_cfg,
+                &split_send,
                 &replay_cache,
                 &pre_auth_sem,
                 &shutdown_rx,
@@ -1040,6 +1077,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
         let metrics = Arc::clone(&metrics);
         let allowed_forwards = Arc::clone(&allowed_forwards);
         let socks5_cfg = Arc::clone(&socks5_cfg);
+        let split_send = split_send.clone();
         let replay_cache = Arc::clone(&replay_cache);
         let pre_auth_sem = Arc::clone(&pre_auth_sem);
         let transport_shutdowns = Arc::clone(&transport_shutdowns);
@@ -1123,6 +1161,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
                                 &metrics,
                                 &allowed_forwards,
                                 &socks5_cfg,
+                                &split_send,
                                 &replay_cache,
                                 &pre_auth_sem,
                                 &rx,
@@ -1152,6 +1191,7 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
                                     &metrics,
                                     &allowed_forwards,
                                     &socks5_cfg,
+                                    &split_send,
                                     &replay_cache,
                                     &pre_auth_sem,
                                     &rx,
@@ -1194,7 +1234,9 @@ pub async fn start_exit(cfg: Config) -> Result<ExitHandle> {
         active_hop_port,
         metrics_addr,
         metrics,
+        startup_cfg: cfg,
         allowed_forwards,
+        split_send,
         shutdown_tx,
         transport_shutdowns,
     })

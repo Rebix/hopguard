@@ -1,16 +1,17 @@
 use crate::auth::ReplayCache;
 use crate::config::{
     Config, ForwardProto, ForwardRule, ProbeConfig, TransportEndpoint, TransportKind, TunnelMode,
+    MAX_TARGET_HOST_LEN,
 };
 use crate::http_proxy::{self, HttpProxyRequest};
-use crate::limits::{RateLimitedStream, TrafficLimiter};
+use crate::limits::{DatagramThrottle, RateLimitedStream, TrafficLimiter};
 use crate::metrics::{spawn_metrics_server, ControlCommand, SharedMetrics};
 use crate::mux::{read_udp_frame, write_udp_frame, MuxClient, MuxStream, MAX_UDP_PAYLOAD};
 use crate::ops;
 use crate::probe::{self, probe_endpoint, probe_existing_mux, ProbeResult};
 use crate::socks5;
 use crate::transport::{self, TransportAcceptor};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -23,13 +24,16 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
+use tokio::task::JoinHandle;
 
 const MAX_UDP_PEERS: usize = 4096;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const PRE_AUTH_CONCURRENCY_LIMIT: usize = 256;
 const CLIENT_CONCURRENCY_LIMIT: usize = 2048;
 const FAILOVER_ALL_FAILED_COOLDOWN: Duration = Duration::from_secs(2);
-const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(12);
+/// Must outlast Exit's worst case (6s DNS lookup + 10s connect) so clients get the real reason.
+const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(18);
+const RULE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -199,6 +203,22 @@ struct ForwardRuleHandle {
     resolved: ForwardRule,
     tcp_addr: Option<SocketAddr>,
     udp_addr: Option<SocketAddr>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ForwardRuleHandle {
+    /// Stops the rule and waits until its sockets are closed, so the port can be bound again.
+    async fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        for task in self.tasks {
+            if tokio::time::timeout(RULE_STOP_TIMEOUT, task).await.is_err() {
+                tracing::warn!(
+                    port = self.resolved.listen_port,
+                    "forward listener did not stop in time"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -228,6 +248,7 @@ pub struct EntryHandle {
     pub metrics: Arc<SharedMetrics>,
     pub control_tx: mpsc::Sender<ControlCommand>,
     pub limiter: Arc<TrafficLimiter>,
+    startup_cfg: Arc<Config>,
     live_cfg: Arc<std::sync::RwLock<Arc<Config>>>,
     forward_registry: Arc<Mutex<HashMap<ForwardKey, ForwardRuleHandle>>>,
     forward_ctx: ForwardSpawnCtx,
@@ -247,66 +268,157 @@ impl EntryHandle {
             .collect()
     }
 
-    /// Zero-downtime hot-reload (`SIGHUP`): updates `backup_exits` and diffs `[[forwards]]`
-    /// without dropping unchanged forward listeners or any active user tunnels.
+    /// Zero-downtime hot-reload (`SIGHUP`): updates `backup_exits`, proxy credentials and pool
+    /// settings, and diffs `[[forwards]]` without dropping unchanged forward listeners or any
+    /// active TCP user tunnels. If a new forward cannot be bound, the previous forwards are
+    /// restored and the running config stays as it was.
     pub async fn reload_config(&self, new_cfg: Config) -> Result<String> {
         new_cfg.validate()?;
         if !new_cfg.role.is_entry() {
             return Err(anyhow!("cannot reload entry with non-entry config"));
         }
-        crate::mux::set_split_send_size(new_cfg.pool.split_send_size_bytes());
-
-        // Update live_cfg first so failover/probe immediately sees new backup_exits.
-        {
-            let mut w = self.live_cfg.write().unwrap_or_else(|p| p.into_inner());
-            *w = Arc::new(new_cfg.clone());
+        if new_cfg.mode != self.startup_cfg.mode {
+            return Err(anyhow!("changing `mode` needs a restart"));
         }
 
         let desired_keys: HashSet<ForwardKey> =
             new_cfg.forwards.iter().map(ForwardKey::from_rule).collect();
+        // Listeners keep the startup bind address, like every other listener on this node.
+        let bind_ip = self.startup_cfg.bind_ip.as_deref();
 
-        let mut added = 0usize;
+        let mut reg = self.forward_registry.lock().await;
+        let old_cfg = read_live_cfg(&self.live_cfg);
+        let old_rules: Vec<ForwardRule> = old_cfg
+            .forwards
+            .iter()
+            .filter(|r| !desired_keys.contains(&ForwardKey::from_rule(r)))
+            .cloned()
+            .collect();
+
+        // Free removed ports first: an edited rule usually keeps its listen port.
         let mut removed = 0usize;
-        let resolved_list: Vec<ForwardRule>;
-        {
-            let mut reg = self.forward_registry.lock().await;
-            let to_remove: Vec<ForwardKey> = reg
-                .keys()
-                .filter(|k| !desired_keys.contains(*k))
-                .cloned()
-                .collect();
-            for key in to_remove {
-                if let Some(old) = reg.remove(&key) {
-                    let _ = old.stop_tx.send(true);
-                    removed += 1;
-                }
+        for rule in &old_rules {
+            if let Some(old) = reg.remove(&ForwardKey::from_rule(rule)) {
+                old.stop().await;
+                removed += 1;
             }
-
-            for rule in &new_cfg.forwards {
-                let key = ForwardKey::from_rule(rule);
-                if reg.contains_key(&key) {
-                    continue;
-                }
-                let handle = spawn_forward_rule(&self.forward_ctx, rule).await?;
-                reg.insert(key, handle);
-                added += 1;
-            }
-
-            resolved_list = reg.values().map(|h| h.resolved.clone()).collect();
         }
+
+        let mut added_keys = Vec::new();
+        for rule in &new_cfg.forwards {
+            let key = ForwardKey::from_rule(rule);
+            if reg.contains_key(&key) {
+                continue;
+            }
+            match spawn_forward_rule(&self.forward_ctx, bind_ip, rule).await {
+                Ok(handle) => {
+                    reg.insert(key.clone(), handle);
+                    added_keys.push(key);
+                }
+                Err(e) => {
+                    for key in added_keys {
+                        if let Some(handle) = reg.remove(&key) {
+                            handle.stop().await;
+                        }
+                    }
+                    for rule in &old_rules {
+                        match spawn_forward_rule(&self.forward_ctx, bind_ip, rule).await {
+                            Ok(handle) => {
+                                reg.insert(ForwardKey::from_rule(rule), handle);
+                            }
+                            Err(e) => tracing::error!(
+                                port = rule.listen_port,
+                                error = %e,
+                                "could not restore forward after a failed reload"
+                            ),
+                        }
+                    }
+                    let resolved = reg.values().map(|h| h.resolved.clone()).collect();
+                    self.metrics.set_forwards(resolved).await;
+                    return Err(e.context("reload cancelled; previous forwards restored"));
+                }
+            }
+        }
+        let added = added_keys.len();
+        let resolved_list: Vec<ForwardRule> = reg.values().map(|h| h.resolved.clone()).collect();
+        *self.live_cfg.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(new_cfg.clone());
+        drop(reg);
 
         self.metrics.set_forwards(resolved_list).await;
         self.metrics
             .set_backup_exits(new_cfg.backup_exits.clone())
             .await;
-        let msg = format!(
+        self.metrics
+            .set_socks5_info(
+                self.startup_cfg.socks5.enabled,
+                self.bound_socks5
+                    .map(|a| a.port())
+                    .unwrap_or(self.startup_cfg.socks5.listen_port),
+                new_cfg.socks5.username.is_some(),
+            )
+            .await;
+        self.metrics
+            .set_http_proxy_info(
+                self.startup_cfg.http_proxy.enabled,
+                self.bound_http_proxy
+                    .map(|a| a.port())
+                    .unwrap_or(self.startup_cfg.http_proxy.listen_port),
+                new_cfg.http_proxy.username.is_some(),
+            )
+            .await;
+
+        let mut msg = format!(
             "hot-reloaded config (+{added}/-{removed} forwards, {} backup exits)",
             new_cfg.backup_exits.len()
         );
+        let pending = restart_only_changes(&self.startup_cfg, &new_cfg);
+        if pending.is_empty() {
+            if let Ok(tok) = new_cfg.encode_token() {
+                self.metrics.set_pairing_token(Some(tok)).await;
+            }
+        } else {
+            msg.push_str(&format!("; restart to apply: {}", pending.join(", ")));
+        }
         self.metrics.push_event(msg.clone()).await;
-        tracing::info!("{msg}");
         Ok(msg)
     }
+}
+
+/// Changed settings that a reload cannot apply to a running node.
+pub(super) fn restart_only_changes(old: &Config, new: &Config) -> Vec<&'static str> {
+    let reverse = old.mode == TunnelMode::Reverse;
+    let exit = old.role.is_exit();
+    [
+        ("psk", old.psk.trim() != new.psk.trim()),
+        ("bind_ip", old.bind_ip != new.bind_ip),
+        ("metrics_addr", old.metrics_addr != new.metrics_addr),
+        ("alerts", old.alerts != new.alerts),
+        ("port_hop", old.port_hop != new.port_hop),
+        ("entry_host", exit && old.entry_host != new.entry_host),
+        ("limits", !exit && old.limits != new.limits),
+        (
+            "transports",
+            (exit || reverse) && old.transports != new.transports,
+        ),
+        ("pool.size", reverse && old.pool.size != new.pool.size),
+        (
+            "socks5",
+            old.socks5.enabled != new.socks5.enabled
+                || old.socks5.listen_port != new.socks5.listen_port
+                || (exit && old.socks5.allow_private_targets != new.socks5.allow_private_targets),
+        ),
+        (
+            "http_proxy",
+            old.http_proxy.enabled != new.http_proxy.enabled
+                || old.http_proxy.listen_port != new.http_proxy.listen_port
+                || (exit
+                    && old.http_proxy.allow_private_targets
+                        != new.http_proxy.allow_private_targets),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
+    .collect()
 }
 
 fn parse_bind_socket_addr(bind_ip: Option<&str>, port: u16) -> Result<SocketAddr> {
@@ -418,8 +530,9 @@ async fn dial_pool_session(
     exit_host: &str,
     endpoint: &TransportEndpoint,
     psk: &[u8; 32],
-    timeout: Duration,
+    cfg: &Config,
 ) -> Option<PooledSession> {
+    let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
     let res = tokio::time::timeout(
         timeout,
         transport::connect_and_auth(exit_host, endpoint, psk),
@@ -428,7 +541,7 @@ async fn dial_pool_session(
     match res {
         Ok(Ok(stream)) => Some(PooledSession {
             id: next_session_id(),
-            mux: MuxClient::spawn(stream),
+            mux: MuxClient::spawn(stream, cfg.pool.split_send_size_bytes()),
             endpoint: endpoint.clone(),
             created_at: Instant::now(),
         }),
@@ -473,8 +586,7 @@ async fn build_active_pool(
 
     let extra = target_size.saturating_sub(1);
     if extra > 0 {
-        let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
-        let futs = (0..extra).map(|_| dial_pool_session(exit_host, &endpoint, psk, timeout));
+        let futs = (0..extra).map(|_| dial_pool_session(exit_host, &endpoint, psk, cfg));
         for sess in futures::future::join_all(futs).await.into_iter().flatten() {
             sessions.push(sess);
         }
@@ -500,7 +612,14 @@ async fn select_best_pool_on_host(
 ) -> Option<(ActivePool, ProbeResult)> {
     let (transports, _) = effective_transports(cfg, psk, metrics).await;
     let futs = transports.iter().enumerate().map(|(idx, ep)| async move {
-        let (res, mux_opt) = probe_endpoint(exit_host, ep, psk, probe_cfg).await;
+        let (res, mux_opt) = probe_endpoint(
+            exit_host,
+            ep,
+            psk,
+            probe_cfg,
+            cfg.pool.split_send_size_bytes(),
+        )
+        .await;
         (idx, ep.clone(), res, mux_opt)
     });
 
@@ -766,7 +885,14 @@ async fn handle_switch_transport(
             let futs = matching.into_iter().map(|(idx, ep)| {
                 let host = active_host.clone();
                 async move {
-                    let (res, mux_opt) = probe_endpoint(&host, &ep, psk, &cfg.probe).await;
+                    let (res, mux_opt) = probe_endpoint(
+                        &host,
+                        &ep,
+                        psk,
+                        &cfg.probe,
+                        cfg.pool.split_send_size_bytes(),
+                    )
+                    .await;
                     (idx, ep, res, mux_opt)
                 }
             });
@@ -894,9 +1020,8 @@ async fn handle_rotate_pool(
     };
 
     let target_size = cfg.pool.size.max(1);
-    let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
     let futs =
-        (0..target_size).map(|_| dial_pool_session(&pool.exit_host, &pool.endpoint, psk, timeout));
+        (0..target_size).map(|_| dial_pool_session(&pool.exit_host, &pool.endpoint, psk, cfg));
     let new_sessions: Vec<PooledSession> = futures::future::join_all(futs)
         .await
         .into_iter()
@@ -983,6 +1108,11 @@ async fn open_mux_stream_with_failover(
     target_port: u16,
     kind: ForwardStreamKind,
 ) -> Option<(MuxStream, u64)> {
+    // A host the stream header cannot carry fails on every session. Refuse it here, or it would
+    // look like a dead pool and tear down a healthy tunnel.
+    if target_host.is_empty() || target_host.len() > MAX_TARGET_HOST_LEN {
+        return None;
+    }
     let mut rx = shutdown_rx.clone();
     tokio::select! {
         _ = wait_shutdown(&mut rx) => None,
@@ -1074,7 +1204,14 @@ async fn maybe_transition_hop_port(
     }
 
     let new_ep = hop_endpoint(cfg, new_hop_port);
-    let (probe_res, mux_opt) = probe_endpoint(&pool.exit_host, &new_ep, psk, &cfg.probe).await;
+    let (probe_res, mux_opt) = probe_endpoint(
+        &pool.exit_host,
+        &new_ep,
+        psk,
+        &cfg.probe,
+        cfg.pool.split_send_size_bytes(),
+    )
+    .await;
     if probe_res.ok {
         if let Some(first_mux) = mux_opt {
             *last_hop_port = Some(new_hop_port);
@@ -1142,9 +1279,8 @@ async fn maintain_pool_slots(
         return;
     }
 
-    let timeout = Duration::from_secs(cfg.probe.timeout_secs.max(1));
     let futs =
-        (0..total_needed).map(|_| dial_pool_session(&pool.exit_host, &pool.endpoint, psk, timeout));
+        (0..total_needed).map(|_| dial_pool_session(&pool.exit_host, &pool.endpoint, psk, cfg));
     let mut shutdown_wait = shutdown_rx.clone();
     let mut replacements: Vec<PooledSession> = tokio::select! {
         _ = wait_shutdown(&mut shutdown_wait) => return,
@@ -1224,7 +1360,6 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
     if !cfg.role.is_entry() {
         return Err(anyhow!("start_entry called with non-entry config"));
     }
-    crate::mux::set_split_send_size(cfg.pool.split_send_size_bytes());
 
     let psk = cfg.psk_bytes()?;
     let cfg = Arc::new(cfg);
@@ -1281,6 +1416,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
             let metrics = Arc::clone(&metrics);
             let replay_cache = Arc::clone(&replay_cache);
             let pre_auth_sem = Arc::clone(&pre_auth_sem);
+            let live_cfg = Arc::clone(&live_cfg);
             let shutdown_handle = shutdown_rx.clone();
             let mut rx = shutdown_rx.clone();
 
@@ -1332,6 +1468,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                             let generation_counter = Arc::clone(&generation_counter);
                             let metrics = Arc::clone(&metrics);
                             let replay_cache = Arc::clone(&replay_cache);
+                            let live_cfg = Arc::clone(&live_cfg);
                             let shutdown_handle = shutdown_handle.clone();
                             let mut task_rx = shutdown_handle.clone();
                             let ep_clone = bound_ep.clone();
@@ -1358,7 +1495,10 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
 
                                 let new_sess = PooledSession {
                                     id: next_session_id(),
-                                    mux: MuxClient::spawn(stream),
+                                    mux: MuxClient::spawn(
+                                        stream,
+                                        read_live_cfg(&live_cfg).pool.split_send_size_bytes(),
+                                    ),
                                     endpoint: ep_clone.clone(),
                                     created_at: Instant::now(),
                                 };
@@ -1477,7 +1617,6 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
             let mut last_hop_port = initial_hop_port;
 
             loop {
-                let cfg = read_live_cfg(&live_cfg);
                 tokio::select! {
                     _ = wait_shutdown(&mut rx) => {
                         let _ = active_lock.write().await.take();
@@ -1489,6 +1628,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                             None => futures::future::pending::<()>().await,
                         }
                     } => {
+                        let cfg = read_live_cfg(&live_cfg);
                         if maybe_transition_hop_port(
                             &cfg,
                             &psk,
@@ -1504,6 +1644,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                         }
                     }
                     _ = ticker.tick() => {
+                        let cfg = read_live_cfg(&live_cfg);
                         if cfg.mode == TunnelMode::Reverse {
                             let target_size = cfg.pool.size.max(1);
                             let (picked, healthy_count) = {
@@ -1786,7 +1927,6 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
 
         tokio::spawn(async move {
             loop {
-                let cfg = read_live_cfg(&live_cfg);
                 tokio::select! {
                     _ = wait_shutdown(&mut rx) => {
                         break;
@@ -1795,6 +1935,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                         let Some(cmd) = cmd else {
                             break;
                         };
+                        let cfg = read_live_cfg(&live_cfg);
                         let cmd_fut = async {
                             match cmd {
                                 ControlCommand::ProbeNow(reply) => {
@@ -1834,6 +1975,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                             &transports,
                                             &psk,
                                             &cfg.probe,
+                                            cfg.pool.split_send_size_bytes(),
                                         )
                                         .await;
                                         metrics.set_transport_results(results.clone()).await;
@@ -1931,7 +2073,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
         let active_lock = Arc::clone(&active_lock);
         let failover_mutex = Arc::clone(&failover_mutex);
         let generation_counter = Arc::clone(&generation_counter);
-        let cfg = Arc::clone(&cfg);
+        let live_cfg = Arc::clone(&live_cfg);
         let metrics = Arc::clone(&metrics);
         let client_conn_sem = Arc::clone(&client_conn_sem);
         let limiter = Arc::clone(&limiter);
@@ -1974,7 +2116,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                         let active_lock = Arc::clone(&active_lock);
                         let failover_mutex = Arc::clone(&failover_mutex);
                         let generation_counter = Arc::clone(&generation_counter);
-                        let cfg = Arc::clone(&cfg);
+                        let cfg = read_live_cfg(&live_cfg);
                         let metrics = Arc::clone(&metrics);
                         let limiter = Arc::clone(&limiter);
                         let shutdown_handle = shutdown_handle.clone();
@@ -2170,7 +2312,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                 }
                             };
                             let (target_host, target_port) = match &req {
-                                HttpProxyRequest::Connect { target_host, target_port }
+                                HttpProxyRequest::Connect { target_host, target_port, .. }
                                 | HttpProxyRequest::PlainHttp { target_host, target_port, .. } => {
                                     (target_host.clone(), *target_port)
                                 }
@@ -2220,12 +2362,21 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                             let mut counted_mux = CountingStream::new(mux_stream, Arc::clone(&metrics));
 
                             match req {
-                                HttpProxyRequest::Connect { .. } => {
+                                HttpProxyRequest::Connect { trailing_bytes, .. } => {
                                     if http_proxy::send_http_connect_established(&mut inbound).await.is_err() {
+                                        return;
+                                    }
+                                    // Bytes the client sent along with its CONNECT headers.
+                                    limiter.record_bytes(trailing_bytes.len() as u64);
+                                    if !trailing_bytes.is_empty()
+                                        && (counted_mux.write_all(&trailing_bytes).await.is_err()
+                                            || counted_mux.flush().await.is_err())
+                                    {
                                         return;
                                     }
                                 }
                                 HttpProxyRequest::PlainHttp { rewritten_head, trailing_bytes, .. } => {
+                                    limiter.record_bytes((rewritten_head.len() + trailing_bytes.len()) as u64);
                                     if counted_mux.write_all(&rewritten_head).await.is_err() {
                                         return;
                                     }
@@ -2286,7 +2437,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
     let mut actual_forwards = Vec::with_capacity(cfg.forwards.len());
     let mut initial_registry = HashMap::new();
     for rule in &cfg.forwards {
-        let handle = spawn_forward_rule(&forward_ctx, rule).await?;
+        let handle = spawn_forward_rule(&forward_ctx, cfg.bind_ip.as_deref(), rule).await?;
         if let Some(addr) = handle.tcp_addr {
             bound_forwards.push((rule.target_port, addr));
         }
@@ -2308,6 +2459,7 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
         metrics,
         control_tx,
         limiter,
+        startup_cfg: cfg,
         live_cfg,
         forward_registry: Arc::new(Mutex::new(initial_registry)),
         forward_ctx,
@@ -2317,19 +2469,39 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
 
 async fn spawn_forward_rule(
     ctx: &ForwardSpawnCtx,
+    bind_ip: Option<&str>,
     rule: &ForwardRule,
 ) -> Result<ForwardRuleHandle> {
-    let cfg_snap = read_live_cfg(&ctx.live_cfg);
     let mut resolved_rule = rule.clone();
-    let listen_addr = parse_bind_socket_addr(cfg_snap.bind_ip.as_deref(), rule.listen_port)?;
+    let listen_addr = parse_bind_socket_addr(bind_ip, rule.listen_port)?;
+    let mut tcp_listener = None;
+    let mut udp_listener = None;
+
+    // Bind everything before spawning, so a failed half of a `both` rule leaves nothing running.
+    if matches!(rule.proto, ForwardProto::Tcp | ForwardProto::Both) {
+        let listener = TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("failed binding TCP forward on {listen_addr}"))?;
+        resolved_rule.listen_port = listener.local_addr()?.port();
+        tcp_listener = Some(listener);
+    }
+    if matches!(rule.proto, ForwardProto::Udp | ForwardProto::Both) {
+        let socket = UdpSocket::bind(listen_addr)
+            .await
+            .with_context(|| format!("failed binding UDP forward on {listen_addr}"))?;
+        if resolved_rule.listen_port == 0 {
+            resolved_rule.listen_port = socket.local_addr()?.port();
+        }
+        udp_listener = Some(socket);
+    }
+
+    let mut tasks = Vec::new();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tcp_addr = None;
     let mut udp_addr = None;
 
-    if matches!(rule.proto, ForwardProto::Tcp | ForwardProto::Both) {
-        let listener = TcpListener::bind(listen_addr).await?;
+    if let Some(listener) = tcp_listener {
         let bound_addr = listener.local_addr()?;
-        resolved_rule.listen_port = bound_addr.port();
         tcp_addr = Some(bound_addr);
 
         let rule = rule.clone();
@@ -2353,7 +2525,7 @@ async fn spawn_forward_rule(
             "entry forward listener ready"
         );
 
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = wait_shutdown(&mut rx) => break,
@@ -2444,15 +2616,12 @@ async fn spawn_forward_rule(
                     }
                 }
             }
-        });
+        }));
     }
 
-    if matches!(rule.proto, ForwardProto::Udp | ForwardProto::Both) {
-        let udp_socket = Arc::new(UdpSocket::bind(listen_addr).await?);
-        let bound_udp_addr = udp_socket.local_addr()?;
-        if resolved_rule.listen_port == 0 {
-            resolved_rule.listen_port = bound_udp_addr.port();
-        }
+    if let Some(socket) = udp_listener {
+        let bound_udp_addr = socket.local_addr()?;
+        let mut udp_socket = Arc::new(socket);
         udp_addr = Some(bound_udp_addr);
 
         let rule = rule.clone();
@@ -2462,6 +2631,7 @@ async fn spawn_forward_rule(
         let live_cfg = Arc::clone(&ctx.live_cfg);
         let psk = ctx.psk;
         let metrics = Arc::clone(&ctx.metrics);
+        let limiter = Arc::clone(&ctx.limiter);
         let shutdown_handle = ctx.shutdown_rx.clone();
         let mut rx = ctx.shutdown_rx.clone();
         let mut rule_rx = stop_rx;
@@ -2474,7 +2644,7 @@ async fn spawn_forward_rule(
             "entry udp forward listener ready"
         );
 
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let peers: Arc<std::sync::Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> =
                 Arc::new(std::sync::Mutex::new(HashMap::new()));
             let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
@@ -2487,14 +2657,23 @@ async fn spawn_forward_rule(
                         let (n, peer) = match recv_res {
                             Ok(res) => res,
                             Err(e) => {
-                                tracing::debug!(error = %e, "entry udp recv_from error");
                                 if e.kind() == std::io::ErrorKind::ConnectionReset
                                     || e.kind() == std::io::ErrorKind::Interrupted
                                     || e.kind() == std::io::ErrorKind::WouldBlock
                                 {
                                     continue;
                                 }
-                                break;
+                                tracing::warn!(
+                                    listen = %bound_udp_addr,
+                                    error = %e,
+                                    "entry UDP forward receive error; retrying"
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    _ = wait_shutdown(&mut rx) => break,
+                                    _ = wait_shutdown(&mut rule_rx) => break,
+                                }
+                                continue;
                             }
                         };
 
@@ -2518,6 +2697,20 @@ async fn spawn_forward_rule(
                             }
                         }
 
+                        // Each client address (IP and port) counts as one connection for [limits].
+                        let ip_guard = match limiter.try_acquire_conn(peer.ip()) {
+                            Ok(g) => g,
+                            Err(rej) => {
+                                tracing::debug!(
+                                    peer = %peer,
+                                    listen = %bound_udp_addr,
+                                    reason = %rej,
+                                    "entry UDP forward rejected by [limits]"
+                                );
+                                continue;
+                            }
+                        };
+
                         let (tx, mut peer_rx) = {
                             let mut guard = peers
                                 .lock()
@@ -2536,7 +2729,8 @@ async fn spawn_forward_rule(
                         };
 
                         let peers = Arc::clone(&peers);
-                        let udp_socket = Arc::clone(&udp_socket);
+                        // Weak until the tunnel stream is open, so a removed rule can free its port.
+                        let udp_socket = Arc::downgrade(&udp_socket);
                         let active_lock = Arc::clone(&active_lock);
                         let failover_mutex = Arc::clone(&failover_mutex);
                         let generation_counter = Arc::clone(&generation_counter);
@@ -2546,8 +2740,12 @@ async fn spawn_forward_rule(
                         let target_port = rule.target_port;
                         let shutdown_handle = shutdown_handle.clone();
                         let mut peer_shutdown = shutdown_handle.clone();
+                        let mut peer_rule_rx = rule_rx.clone();
+                        let mut c2s_throttle = DatagramThrottle::new(Arc::clone(&limiter));
+                        let mut s2c_throttle = DatagramThrottle::new(Arc::clone(&limiter));
 
                         tokio::spawn(async move {
+                            let _ip_guard = ip_guard;
                             let _peer_guard = UdpPeerGuard {
                                 peers,
                                 peer,
@@ -2571,6 +2769,9 @@ async fn spawn_forward_rule(
                                 tracing::debug!(peer = %peer, "no healthy mux stream for entry udp forward");
                                 return;
                             };
+                            let Some(sock_rx) = udp_socket.upgrade() else {
+                                return;
+                            };
 
                             let _conn_guard = ActiveConnGuard::new(Arc::clone(&metrics));
 
@@ -2581,7 +2782,6 @@ async fn spawn_forward_rule(
                             let last_s2c = Arc::clone(&last_activity_ms);
                             let metrics_tx = Arc::clone(&metrics);
                             let metrics_rx = Arc::clone(&metrics);
-                            let sock_rx = Arc::clone(&udp_socket);
 
                             let c2s = async move {
                                 while let Some(pkt) = peer_rx.recv().await {
@@ -2590,6 +2790,7 @@ async fn spawn_forward_rule(
                                         Ordering::Relaxed,
                                     );
                                     let len = pkt.len() as u64;
+                                    c2s_throttle.admit(pkt.len()).await;
                                     if write_udp_frame(&mut mux_w, &pkt).await.is_err() {
                                         break;
                                     }
@@ -2600,13 +2801,17 @@ async fn spawn_forward_rule(
                             let s2c = async move {
                                 let mut frame_buf = Vec::with_capacity(2048);
                                 while let Ok(n) = read_udp_frame(&mut mux_r, &mut frame_buf).await {
+                                    s2c_throttle.admit(n).await;
+                                    // One undeliverable datagram is packet loss, not the end of
+                                    // the flow; the idle timer ends a flow that stays broken.
+                                    if let Err(e) = sock_rx.send_to(&frame_buf[..n], peer).await {
+                                        tracing::debug!(peer = %peer, error = %e, "entry udp send_to failed");
+                                        continue;
+                                    }
                                     last_s2c.store(
                                         start.elapsed().as_millis() as u64,
                                         Ordering::Relaxed,
                                     );
-                                    if sock_rx.send_to(&frame_buf[..n], peer).await.is_err() {
-                                        break;
-                                    }
                                     metrics_rx.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
                                 }
                             };
@@ -2629,6 +2834,7 @@ async fn spawn_forward_rule(
                                 _ = s2c => {}
                                 _ = idle_fut => {}
                                 _ = wait_shutdown(&mut peer_shutdown) => {}
+                                _ = wait_shutdown(&mut peer_rule_rx) => {}
                             }
                         });
                     }
@@ -2639,7 +2845,13 @@ async fn spawn_forward_rule(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
-        });
+
+            // Finish only when the port is really free: flows drop their socket handle on stop.
+            while let Err(shared) = Arc::try_unwrap(udp_socket) {
+                udp_socket = shared;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }));
     }
 
     Ok(ForwardRuleHandle {
@@ -2647,5 +2859,6 @@ async fn spawn_forward_rule(
         resolved: resolved_rule,
         tcp_addr,
         udp_addr,
+        tasks,
     })
 }
