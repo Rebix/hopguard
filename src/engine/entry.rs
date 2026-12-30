@@ -439,6 +439,24 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Fails over only when the pool is exhausted, mostly unhealthy, or failing persistently.
+fn should_failover_after_probe_failure(
+    target_size: usize,
+    remaining_healthy: usize,
+    consecutive_failures: u32,
+    fail_threshold: u32,
+) -> bool {
+    if remaining_healthy == 0 {
+        return true;
+    }
+    if consecutive_failures < fail_threshold {
+        return false;
+    }
+    let target = target_size.max(1);
+    remaining_healthy * 2 <= target
+        || consecutive_failures >= fail_threshold.saturating_mul(4)
+}
+
 fn retire_mux_client(mux: MuxClient, mut shutdown_rx: watch::Receiver<bool>) {
     if mux.is_closed() {
         return;
@@ -1825,7 +1843,12 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                                         detail = %detail,
                                                         "sustained probe failed; retired session"
                                                     );
-                                                    if consecutive_failures >= cfg.probe.fail_threshold || remaining_healthy == 0 {
+                                                    if should_failover_after_probe_failure(
+                                                        cfg.pool.size.max(1),
+                                                        remaining_healthy,
+                                                        consecutive_failures,
+                                                        cfg.probe.fail_threshold,
+                                                    ) {
                                                         Some(detail)
                                                     } else {
                                                         if let Some(ref p) = updated_pool {
@@ -1874,7 +1897,12 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                                     error = %e,
                                                     "probe stream error; retired session"
                                                 );
-                                                if consecutive_failures >= cfg.probe.fail_threshold || remaining_healthy == 0 {
+                                                if should_failover_after_probe_failure(
+                                                    cfg.pool.size.max(1),
+                                                    remaining_healthy,
+                                                    consecutive_failures,
+                                                    cfg.probe.fail_threshold,
+                                                ) {
                                                     Some(e.to_string())
                                                 } else {
                                                     if let Some(ref p) = updated_pool {
@@ -2869,4 +2897,34 @@ async fn spawn_forward_rule(
         udp_addr,
         tasks,
     })
+}
+
+#[cfg(test)]
+mod failover_gate_tests {
+    use super::should_failover_after_probe_failure as gate;
+
+    #[test]
+    fn isolated_session_failure_does_not_fail_over_healthy_pool() {
+        assert!(!gate(16, 15, 1, 2));
+        assert!(!gate(16, 15, 2, 2));
+        assert!(!gate(16, 14, 2, 2));
+        assert!(!gate(16, 9, 2, 2));
+    }
+
+    #[test]
+    fn half_pool_loss_after_threshold_triggers_failover() {
+        assert!(!gate(16, 8, 1, 2));
+        assert!(gate(16, 8, 2, 2));
+        assert!(gate(16, 0, 0, 2));
+        assert!(gate(2, 1, 1, 1));
+        assert!(gate(1, 0, 0, 1));
+    }
+
+    #[test]
+    fn prolonged_failure_streak_fails_over_even_if_refills_succeed() {
+        assert!(!gate(16, 15, 7, 2));
+        assert!(gate(16, 15, 8, 2));
+        assert!(!gate(16, 15, 3, 1));
+        assert!(gate(16, 15, 4, 1));
+    }
 }
