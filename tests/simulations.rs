@@ -1161,6 +1161,7 @@ async fn sim_per_ip_connection_limit_and_raii_release_e2e() {
 
     let mut entry_cfg = base_cfg(Role::Entry, psk, exit_node.bound_transports.clone(), fwd);
     entry_cfg.limits = LimitsConfig {
+        max_conns: 2048,
         max_conns_per_ip: 2,
         max_kbps_per_conn: 0,
         max_daily_gb: 0,
@@ -1750,6 +1751,7 @@ async fn sim_rate_limited_stream_throttling_and_integrity_e2e() {
 
     let mut entry_cfg = base_cfg(Role::Entry, psk, exit_node.bound_transports.clone(), fwd);
     entry_cfg.limits = LimitsConfig {
+        max_conns: 2048,
         max_conns_per_ip: 0,
         max_kbps_per_conn: 256, // 256 KiB/s cap
         max_daily_gb: 0,

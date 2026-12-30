@@ -483,6 +483,7 @@ sudo systemctl reload hopguard
 
 ```toml
 [limits]
+max_conns = 4096           # global concurrent Entry connections (default 2048, 0 = unlimited)
 max_conns_per_ip = 32      # 0 = unlimited
 max_kbps_per_conn = 4096   # KiB/s per connection (0 = unlimited)
 max_daily_gb = 100         # Total UTC daily GiB cap on Entry (0 = unlimited)
