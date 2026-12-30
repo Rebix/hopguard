@@ -29,6 +29,8 @@ use tokio::task::JoinHandle;
 const MAX_UDP_PEERS: usize = 4096;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const PRE_AUTH_CONCURRENCY_LIMIT: usize = 256;
+/// Sessions probed at once to confirm that a transport is failing before leaving it.
+const FAILOVER_CONFIRM_PROBES: usize = 3;
 const FAILOVER_ALL_FAILED_COOLDOWN: Duration = Duration::from_secs(2);
 /// Must outlast Exit's worst case (6s DNS lookup + 10s connect) so clients get the real reason.
 const SOCKS5_UPSTREAM_STATUS_TIMEOUT: Duration = Duration::from_secs(18);
@@ -453,8 +455,37 @@ fn should_failover_after_probe_failure(
         return false;
     }
     let target = target_size.max(1);
-    remaining_healthy * 2 <= target
-        || consecutive_failures >= fail_threshold.saturating_mul(4)
+    remaining_healthy * 2 <= target || consecutive_failures >= fail_threshold.saturating_mul(4)
+}
+
+/// Probes a few other sessions at once to tell a few bad sessions from a throttled transport.
+/// A throttled transport still accepts new sessions, so the pool looks full while no data flows.
+async fn rest_of_pool_is_failing(
+    pool: Option<&ActivePool>,
+    probe_cfg: &ProbeConfig,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> bool {
+    let Some(pool) = pool else {
+        return false;
+    };
+    let probes: Vec<_> = pool
+        .sessions
+        .iter()
+        .filter(|s| !s.mux.is_closed())
+        .take(FAILOVER_CONFIRM_PROBES)
+        .map(|s| probe_existing_mux(&s.mux, s.endpoint.kind, s.endpoint.port, probe_cfg))
+        .collect();
+    let sampled = probes.len();
+    let mut shutdown_wait = shutdown_rx.clone();
+    let results = tokio::select! {
+        _ = wait_shutdown(&mut shutdown_wait) => return false,
+        r = futures::future::join_all(probes) => r,
+    };
+    let failed = results
+        .iter()
+        .filter(|r| !matches!(r, Ok(res) if res.ok))
+        .count();
+    failed * 2 > sampled
 }
 
 fn retire_mux_client(mux: MuxClient, mut shutdown_rx: watch::Receiver<bool>) {
@@ -1848,7 +1879,9 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                                         remaining_healthy,
                                                         consecutive_failures,
                                                         cfg.probe.fail_threshold,
-                                                    ) {
+                                                    ) || (consecutive_failures >= cfg.probe.fail_threshold
+                                                        && rest_of_pool_is_failing(updated_pool.as_ref(), &cfg.probe, &shutdown_handle).await)
+                                                    {
                                                         Some(detail)
                                                     } else {
                                                         if let Some(ref p) = updated_pool {
@@ -1902,7 +1935,9 @@ pub async fn start_entry(cfg: Config) -> Result<EntryHandle> {
                                                     remaining_healthy,
                                                     consecutive_failures,
                                                     cfg.probe.fail_threshold,
-                                                ) {
+                                                ) || (consecutive_failures >= cfg.probe.fail_threshold
+                                                    && rest_of_pool_is_failing(updated_pool.as_ref(), &cfg.probe, &shutdown_handle).await)
+                                                {
                                                     Some(e.to_string())
                                                 } else {
                                                     if let Some(ref p) = updated_pool {
